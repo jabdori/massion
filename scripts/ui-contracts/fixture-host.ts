@@ -28,6 +28,7 @@ import {ENVIRONMENT_WORK_SCREENS,recordedEnvironmentWorkFixture} from './environ
 export type FixtureStep={selector:string;action:'click'|'fill';value?:string;readySelector?:string}|{action:'offline';value:'true'|'false';readySelector?:string};
 export interface ScreenFixture {
  desktopSettings?:DesktopSettings;
+ menuBarItem?:boolean;
  screen:string;
  description:string;
  now:number;
@@ -86,7 +87,14 @@ const csp=["default-src 'self'","script-src 'self' "+scriptHashes.join(' '),"sty
 
 export async function startFixtureHost(screen:string|ScreenFixture,options:{daemonSecret?:string;port?:number}={}):Promise<{url:string;fixture:ScreenFixture;close:()=>Promise<void>}>{
  const fixture=typeof screen==='string'?await loadFixture(screen):structuredClone(screen);
- const page=fixture.desktopSettings?workbenchPage.replace('<script>',`<script>window.massionDesktop=Object.freeze({getSettings:async()=>(${JSON.stringify(fixture.desktopSettings)})});\n`):workbenchPage;
+ const page=fixture.desktopSettings?workbenchPage.replace('<script>',`<script>{
+  const settings=${JSON.stringify(fixture.desktopSettings)};
+  let menuBarItem=${JSON.stringify(fixture.menuBarItem??null)};
+  window.massionDesktop=Object.freeze({
+   getSettings:async()=>({...settings}),
+   ...(typeof menuBarItem==='boolean'&&{getMenuBarItem:async()=>menuBarItem,saveMenuBarItem:async value=>menuBarItem=value}),
+  });
+ }\n`):workbenchPage;
  const policy=page===workbenchPage?csp:csp.replace(scriptHashes.join(' '),[...page.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match=>"'sha256-"+createHash('sha256').update(match[1]!).digest('base64')+"'").join(' '));
  const authenticate=options.daemonSecret===undefined?undefined:daemonGuard(options.daemonSecret);
  let origin='';

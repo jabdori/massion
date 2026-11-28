@@ -103,7 +103,7 @@ async function harness(t:any,overrides:Partial<ClientServiceOptions>&{core?:Fake
   buffer=Buffer.concat([buffer,chunk]);let index;
   while((index=buffer.indexOf(0x0a))>=0){const line=buffer.subarray(0,index).toString('utf8');buffer=buffer.subarray(index+1);if(line)lines.push(line);}
  });
- return {service,client,lines,core,calls,async expect(match:(value:any)=>boolean,timeoutMs=4000){
+ return {service,client,lines,core,calls,settingsFile:join(root,'notifications.json'),async expect(match:(value:any)=>boolean,timeoutMs=4000){
   const deadline=Date.now()+timeoutMs;
   while(Date.now()<deadline){
    for(const line of lines){const value=JSON.parse(line);if(match(value))return value;}
@@ -206,6 +206,38 @@ test('settings, notification preference and restart are daemon-side requests',as
  const restarted=await expect(value=>value.id==='restart');
  assert.deepEqual(calls,['stopCore','startCore']);
  assert.equal(JSON.parse(restarted.body).restartStatus,'idle');
+});
+
+test('the relay refuses menu bar writes and preserves native-independent notification settings',async t=>{
+ const {client,expect,calls}=await harness(t,{settings:{notifications:false}});
+ client.write(JSON.stringify({id:'off',method:'POST',path:'/desktop/menu-bar-item',body:'false'})+'\n');
+ const off=await expect(value=>value.id==='off');
+ assert.equal(off.error?.code,'path');
+ client.write(JSON.stringify({id:'before',method:'GET',path:'/desktop/settings'})+'\n');
+ const before=JSON.parse((await expect(value=>value.id==='before')).body);
+ assert.equal(before.notifications,false);
+ assert.equal(before.restartRequired,false);
+ client.write(JSON.stringify({id:'bad-menu-bar',method:'POST',path:'/desktop/menu-bar-item'})+'\n');
+ assert.equal((await expect(value=>value.id==='bad-menu-bar')).error.code,'path');
+ client.write(JSON.stringify({id:'notification',method:'POST',path:'/desktop/notifications',body:'true'})+'\n');
+ assert.equal(JSON.parse((await expect(value=>value.id==='notification')).body).notifications,true);
+ client.write(JSON.stringify({id:'on',method:'POST',path:'/desktop/menu-bar-item',body:'true'})+'\n');
+ assert.equal((await expect(value=>value.id==='on')).error.code,'path');
+ assert.deepEqual(calls,[]);
+});
+
+test('the relay reads and retains the prior two-field notification file',async t=>{
+ const {client,expect,calls,settingsFile}=await harness(t,{settings:{notifications:true,showMenuBarItem:false}});
+ client.write(JSON.stringify({id:'old',method:'GET',path:'/desktop/settings'})+'\n');
+ const read=await expect(value=>value.id==='old');
+ assert.equal(read.status,200);
+ assert.equal(JSON.parse(read.body).notifications,true);
+ client.write(JSON.stringify({id:'save-old',method:'POST',path:'/desktop/notifications',body:'false'})+'\n');
+ assert.equal(JSON.parse((await expect(value=>value.id==='save-old')).body).notifications,false);
+ assert.deepEqual(JSON.parse(await readFile(settingsFile,'utf8')),{notifications:false,showMenuBarItem:false});
+ client.write(JSON.stringify({id:'restart-old',method:'POST',path:'/desktop/restart'})+'\n');
+ assert.equal((await expect(value=>value.id==='restart-old')).status,200);
+ assert.deepEqual(calls,['stopCore','startCore']);
 });
 
 test('a stalled core request times out to a sanitized error',async t=>{
