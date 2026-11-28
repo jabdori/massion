@@ -411,7 +411,11 @@ export class ConfiguredTextRuntime implements WorkRuntime {
    };
    const advanced=(snapshot:Snapshot<Mission>|null|undefined)=>!!snapshot&&snapshot.revision>expectedRevision&&runIn(snapshot)?.id!==runId;
    const snapshot=await readActivation().catch(()=>undefined);
-   if(snapshot&&matches(snapshot)){if(this.draining)return this.expire(missionId,workId,runId,ownership.dispatchId,Math.max(Date.now(),ownership.startedAt),'host-shutdown');throw new RunUnsettledError(missionId,workId,runId,snapshot,error);}
+   if(snapshot&&matches(snapshot)){
+    if(this.draining)try{return await this.expire(missionId,workId,runId,ownership.dispatchId,Math.max(Date.now(),ownership.startedAt),'host-shutdown');}
+    catch(cause){if(cause instanceof RunUnsettledError)throw cause;throw new RunUnsettledError(missionId,workId,runId,snapshot,cause);}
+    throw new RunUnsettledError(missionId,workId,runId,snapshot,error);
+   }
    if(snapshot&&error instanceof DomainError){throw error;}
    if(snapshot&&advanced(snapshot))return {status:'conflict',snapshot};
    this.#unconfirmed={key:missionId+'\0'+workId,confirm:async()=>{

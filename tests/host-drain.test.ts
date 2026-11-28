@@ -1,7 +1,7 @@
 import {MonthlyBudgetService,MONTHLY_BUDGET_ID} from '../src/monthly-budget.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {once} from 'node:events';
+import {EventEmitter,once} from 'node:events';
 import {createConnection} from 'node:net';
 import {Application} from '../src/application.ts';
 import {ConfiguredTextRuntime} from '../src/configured-runtime.ts';
@@ -34,8 +34,29 @@ test('durable shutdown closure failure surfaces admitted-unsettled and cannot be
  const f=await fixture(t,false,{hold:'executor'}),store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:any)=>{if(input.events.some((e:any)=>e.type==='stop-owned-runtime'))throw Error('Owned fixture unavailable during drain closure');return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),runtime=new ConfiguredTextRuntime(store,f.config),server=createWorkbench(store,f.root,{runtime,drainTimeoutMs:3000});server.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();assert.ok(address&&typeof address==='object');const response=fetch(`http://127.0.0.1:${address.port}/missions/mission/run`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId:'unsettled-drain',workId:'fresh',expectedRevision:(await f.current()).revision})});await f.until(()=>f.calls.length===1);const drain=server.drain(),r=await response;assert.equal(r.status,503);assert.equal((await r.json()).outcome,'admitted-unsettled');assert.deepEqual(await drain,{status:'unsettled',timedOut:false});assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeInterruption,undefined);
 });
 
-test('admission unknown without exact readback reports unsettled shutdown, never false clean',async t=>{
- const f=await fixture(t);let held=false,closed=false,release!:()=>void;const gate=new Promise<void>(r=>release=r);t.after(()=>release());const store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:any)=>{const result=await target.commit(input);if(!held&&input.commandId==='unknown-activation'){held=true;await gate;closed=true;throw Error('Owned committed activation ACK lost');}return result;};if(key==='load')return async(id:string)=>{if(closed)throw Error('Owned readback unavailable');return target.load(id);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),runtime=new ConfiguredTextRuntime(store,f.config),server=createWorkbench(store,f.root,{runtime,drainTimeoutMs:3000});server.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();assert.ok(address&&typeof address==='object');const response=fetch(`http://127.0.0.1:${address.port}/missions/mission/run`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId:'unknown-activation',workId:'fresh',expectedRevision:(await f.current()).revision})});await f.until(()=>held);const drain=server.drain();release();const r=await response;assert.equal(r.status,503);assert.equal((await r.json()).outcome,'unknown');assert.deepEqual(await drain,{status:'unsettled',timedOut:false});assert.equal(f.calls.length,0);assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeRun!.id,'unknown-activation');
+for(const readback of ['unavailable','confirmed'] as const)test(`lost activation acknowledgement with ${readback} readback reports unsettled shutdown`,{timeout:10000},async t=>{
+ const f=await fixture(t),gate=new EventEmitter(),held=once(gate,'held',{signal:t.signal}),commandId='unknown-activation';let lost=false;
+ const store=new Proxy(f.store,{get(target,key){
+  if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
+   const result=await target.commit(input);
+   if(input.commandId===commandId){const proceed=once(gate,'continue',{signal:t.signal});gate.emit('held');await proceed;lost=true;throw new Error('Owned committed activation ACK lost');}
+   return result;
+  };
+  if(key==='load')return async(id:string)=>{if(lost&&id==='mission')throw new Error('Owned shutdown closure read unavailable');return target.load(id);};
+  if(key==='readState')return async(id?:string)=>{if(lost&&id==='mission'&&readback==='unavailable')throw new Error('Owned activation readback unavailable');return target.readState(id);};
+  const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+ }}),runtime=new ConfiguredTextRuntime(store,f.config),server=createWorkbench(store,f.root,{runtime,drainTimeoutMs:3000});
+ t.after(()=>{server.close();server.closeAllConnections();});
+ const listening=once(server,'listening',{signal:t.signal});server.listen(0,'127.0.0.1');await listening;
+ const address=server.address();assert.ok(address&&typeof address==='object');
+ const response=fetch(`http://127.0.0.1:${address.port}/missions/mission/run`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId,workId:'fresh',expectedRevision:(await f.current()).revision}),signal:AbortSignal.any([t.signal,AbortSignal.timeout(4000)])});
+ try{
+  await Promise.race([held,response.then(()=>assert.fail('Activation acknowledgement was never held'))]);
+  const drain=server.drain();gate.emit('continue');
+  const r=await response;assert.equal(r.status,503);assert.equal((await r.json()).outcome,readback==='confirmed'?'admitted-unsettled':'unknown');
+  assert.deepEqual(await drain,{status:'unsettled',timedOut:false});
+  assert.equal(f.calls.length,0);assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeRun!.id,commandId);
+ }finally{gate.emit('continue');}
 });
 
 test('host drain waits for its owned runtime even when no HTTP response socket remains',async t=>{
