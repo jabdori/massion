@@ -143,17 +143,18 @@ export class ProductService {
   input=structuredClone(input);
   if(!input||typeof input!=='object'||Object.hasOwn(input,'selection')||!this.runtime.resolveDefault)return runSequence(this.app.store,this.runtime,missionId,input);
   // Capacity is captured before any await so a request made while the host is busy is refused, not deferred.
-  const busyAtEntry=this.runtime.hasActiveAdmission?.()??false;
+  const busyAtEntry=this.runtime.activeWorkKey()!==undefined;
   const [fence,snapshot]=await Promise.all([captureRuntimeFence(this.app.store,this.runtime),this.app.store.load(missionId)]);if(!snapshot)throw new DomainError('Unknown Mission');const resolved=await this.resolveFresh(snapshot.value,input.works?.[0]?.workId,fence);
   // Resolve and enter synchronously: the sequence captures the configuration that produced this choice.
   if(resolved.status==='unresolved')return runSequence(this.app.store,this.runtime,missionId,input,resolved.diagnostics,busyAtEntry,undefined,fence);
   return {...await runSequence(this.app.store,this.runtime,missionId,input,undefined,busyAtEntry,(mission,workId)=>this.resolveFresh(mission,workId),fence),selection:{source:'default' as const,choice:resolved.choice}};
  }
  /** `activationActorId` and `expectedDefault` are set only by the conversation host path; HTTP runs are the owner's. `expectedDefault` is the default choice an earlier check approved: a different one now refuses the run. */
- async run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string,expectedDefault?:ExecutionChoice){if(!this.runtime)throw new Error('No explicitly configured Work runtime');
+ async run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string,expectedDefault?:ExecutionChoice,onAdmission?:()=>void){if(!this.runtime)throw new Error('No explicitly configured Work runtime');
   choice=structuredClone(choice);expectedDefault=structuredClone(expectedDefault);
-  const busyAtEntry=this.runtime.hasActiveAdmission?.()??false;
+  const active=this.runtime.activeWorkKey(),busyAtEntry=active!==undefined&&active!==missionId+'\0'+workId;
   const [fence,snapshot]=await Promise.all([captureRuntimeFence(this.app.store,this.runtime),this.app.store.load(missionId)]);if(!snapshot)throw new DomainError('Unknown Mission');
+  if(onAdmission)fence.onAdmission=onAdmission;
   const resolved=choice===undefined&&this.runtime.resolveDefault?await this.resolveFresh(snapshot.value,workId,fence):undefined;
   const changed=await checkRuntimeFence(this.app.store,this.runtime,fence);if(changed)return rejectedRun({...workAdmissionPreflight(snapshot,workId,expectedRevision),ready:false,diagnostics:[changed]},snapshot);
   if(!resolved){if(busyAtEntry){const checked=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return rejectedRun(checked.ready?hostBusyPreflight(checked):checked,snapshot);}return withRuntimeFence(fence,()=>this.runtime!.run(missionId,workId,runId,expectedRevision,choice,activationActorId));}

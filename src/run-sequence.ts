@@ -31,7 +31,7 @@ function plannedPrerequisites(snapshot:Snapshot<Mission>,w:Work,earlier:Set<stri
  resolvedPrerequisites(snapshot.value,view);
 }
 export async function runSequence(store:Store<Mission>,runtime:WorkRuntime,missionId:string,submitted:RunSequenceInput,unresolved?:ConnectionDiagnostic[],entryBusy?:boolean,resolveChoice?:(mission:Mission,workId:string)=>Promise<DefaultResolution>,originalFence?:RuntimeFence):Promise<RunSequenceResult>{
- const input=structuredClone(submitted);bound(input);const busyAtEntry=entryBusy??runtime.hasActiveAdmission?.()??false;
+ const input=structuredClone(submitted);bound(input);const busyAtEntry=entryBusy??(runtime.activeWorkKey()!==undefined);
  const [fence,initial]=await Promise.all([originalFence??captureRuntimeFence(store,runtime),store.load(missionId)]);if(!initial)throw new DomainError('Unknown Mission');let snapshot:Snapshot<Mission>=initial;const configuration=fence.configuration;
  const results:RunSequenceResult['results']=[],completedWorkIds:string[]=[],stop=(entry:SequenceWork,index:number,result:RuntimeResult):RunSequenceResult=>({
   status:'stopped',snapshot:result.snapshot,completedWorkIds,

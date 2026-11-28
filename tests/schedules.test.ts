@@ -2,22 +2,39 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {duplexPair} from 'node:stream';
+import type {Socket} from 'node:net';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tempRoot} from './support/temp-root.ts';
 import {join} from 'node:path';
 import {createHostConnections,parseHostManifest} from '../src/host-connections.ts';
-import {CommitOutcomeUnknownError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
+import {CommitOutcomeUnknownError,FeedAdmissionError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
 import type {Store} from '../src/storage.ts';
 import {ProductService} from '../src/product.ts';
+import {Application} from '../src/application.ts';
 import {AssistantService} from '../src/assistant-service.ts';
 import {validateMissionJournalLineage} from '../src/backup-lineage.ts';
-import {DomainError} from '../src/domain.ts';
+import {DomainError,hash} from '../src/domain.ts';
 import type {Actor,Mission} from '../src/domain.ts';
 import {TextArtifactStore} from '../src/text-artifacts.ts';
 import {createWorkbench} from '../src/server.ts';
 import {SCHEDULES_ID,SchedulesService,applySchedules,replaySchedules,nextSlot,scheduleWorkProducer} from '../src/schedules.ts';
 import type {SchedulesCommand,SchedulesState} from '../src/schedules.ts';
 import {copy} from '../src/ui-copy.ts';
+import {createClientService} from '../desktop/client-relay.ts';
+import {authenticatedFetch} from '../desktop/auth.ts';
+import {ConfiguredTextRuntime,RunAdmissionUnknownError} from '../src/configured-runtime.ts';
+import type {RuntimeResult,WorkRuntime} from '../src/configured-runtime.ts';
+import {SelectableTextRuntime} from '../src/selectable-runtime.ts';
+import {ConnectionCatalog} from '../src/provider-profiles.ts';
+import {chatProfileFactory} from '../src/chat-profile-factory.ts';
+import {fixtureOptions} from './support/steering-resume-fixture.ts';
+import {memberProcedures} from '../src/internal-teams.ts';
+import {growthStore} from './support/growth-fixture.ts';
+import type {BrowserAdapter} from '../src/browser-runtime.ts';
+import {MEMBERS_ID,MembersService,applyMembers,admittedMemberId,proposalDecisionId,PROPOSAL_PREFIX} from '../src/members.ts';
+import {ASSISTANT_ACTOR_ID,assistantTurnId,assistantWorkId,ownerMessageId,segmentId} from '../src/assistant-conversation.ts';
 
 // docs/architecture/results-and-schedules.md: one morning briefing schedule, run by the host scheduler under a cumulative budget; unknown is never resent. Fixture-class only, no model call for the briefing.
 const manifest=parseHostManifest({version:1,revision:'fixture-v1',mode:'local-http-mock',connections:[{id:'fixture',label:'Fixture',providerType:'compatible',baseUrl:'http://127.0.0.1:9999/v1/',models:['executor','verifier','representative']}]});
@@ -25,18 +42,22 @@ const turn=(reply:string,title?:string)=>JSON.stringify({reply,work:title===unde
 const owner={id:'local-owner',roles:['owner' as const]},host={id:'assistant-representative',roles:['assistant' as const]};
 const DAY=86400000,T0=Date.UTC(2026,10,5,23,0);// 08:00 on Nov 6 in UTC+9 is 23:00 UTC on Nov 5.
 
-async function setup(t:test.TestContext,answer?:string,beforeExecutor?:()=>Promise<void>){
+function setup(t:test.TestContext,answer?:string,beforeExecutor?:()=>Promise<void|'length'>,beforeAnswer?:()=>Promise<void>){
+ return setupWithStore(t,new InMemoryStore<any>(),answer,beforeExecutor,beforeAnswer);
+}
+async function setupWithStore<S extends Store<any>>(t:test.TestContext,store:S,answer?:string,beforeExecutor?:()=>Promise<void|'length'>,beforeAnswer?:()=>Promise<void>){
  const root=await mkdtemp(join(tempRoot(),'massion-schedules-'));t.after(()=>rm(root,{recursive:true,force:true}));
- const store=new InMemoryStore<any>(),artifacts=new TextArtifactStore(join(root,'artifacts')),script:string[]=[];let calls=0;const start=Date.now();let now=start;const clock=()=>now;
- const completion=(model:string,content:string)=>new Response(JSON.stringify({id:'fixture',object:'chat.completion',created:1,model,choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content}}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}),{headers:{'content-type':'application/json'}});
+ const artifacts=new TextArtifactStore(join(root,'artifacts')),script:string[]=[];let calls=0;const start=Date.now();let now=start;const clock=()=>now;
+ const completion=(model:string,content:string,finishReason='stop')=>new Response(JSON.stringify({id:'fixture',object:'chat.completion',created:1,model,choices:[{index:0,finish_reason:finishReason,message:{role:'assistant',content}}],usage:{prompt_tokens:1,completion_tokens:1,total_tokens:2}}),{headers:{'content-type':'application/json'}});
  const transport=async(_url:string|URL|Request,init?:RequestInit)=>{calls++;
   const body=JSON.parse(String(init!.body)),prompt=JSON.parse(body.messages[0].content);
-  if(Object.hasOwn(prompt,'currentMessage'))return completion(body.model,script.shift()??turn('Hello.'));
+  if(Object.hasOwn(prompt,'currentMessage')){if(beforeAnswer)await beforeAnswer();return completion(body.model,script.shift()??turn('Hello.'));}
   if(prompt.artifact)return completion(body.model,JSON.stringify({artifactSha256:prompt.binding.artifactSha256,criteriaVersion:prompt.criteria.version,criteriaHash:prompt.binding.criteriaHash,verdict:'passed',checks:[{criterion:prompt.criteria.description,passed:true,quote:answer?answer.split('\n')[0]!:'Answer bounded',reason:'Controlled fixture'}]}));
-  if(body.model==='executor')await beforeExecutor?.();
-  return completion(body.model,answer??'- Answer bounded fixture text\n- Second point');
+  const finishReason=body.model==='executor'?await beforeExecutor?.():undefined;
+  return completion(body.model,answer??'- Answer bounded fixture text\n- Second point',finishReason??'stop');
  };
- const m=createHostConnections(store,artifacts,{manifest,allowLiveExecution:false},{transport,readEnvironment:()=>'fixture-only-not-a-secret',settings:new InMemoryHostSettings()});
+ const settings=new InMemoryHostSettings();
+ const m=createHostConnections(store,artifacts,{manifest,allowLiveExecution:false},{transport,readEnvironment:()=>'fixture-only-not-a-secret',settings});
  const profile=(model:string)=>(m.list().runtime.connections as any[]).find(p=>p.model===model).id as string;
  const product=new ProductService(store,undefined,m,artifacts);
  await product.create({id:'intake',purpose:'Owner requests',scope:'local',constraints:[],criteria:{version:1,description:'Answer the owner request',oracle:'bounded-text-review/v1'}},'create-intake');
@@ -46,10 +67,500 @@ async function setup(t:test.TestContext,answer?:string,beforeExecutor?:()=>Promi
  await assistant.setSettings({profileId:profile('representative'),outputTokenCap:64,intakeMissionId:'intake',expectedConfigHash:m.list().configHash});
  let failRead=false;const schedules=new SchedulesService(store,async()=>{if(failRead)throw new Error('read failed');return assistant.read();},clock);
  const say=async(text:string,title?:string)=>{script.push(turn('On it.',title));const view=await assistant.read();const target=!view.segment?{segment:1,expectedRevision:0}:{segment:view.head,expectedRevision:view.segment.revision};const r=await assistant.send({commandId:randomUUID(),...target,text});await assistant.idle();return r;};
- return {root,store,artifacts,m,product,assistant,schedules,say,queueWork:(title:string)=>script.push(turn('On it.',title)),start,now:()=>now,setNow:(v:number)=>{now=v;},failRead:(v:boolean)=>{failRead=v;},calls:()=>calls};
+ return {root,store,artifacts,m,settings,transport,product,assistant,schedules,say,queueWork:(title:string)=>script.push(turn('On it.',title)),start,now:()=>now,setNow:(v:number)=>{now=v;},failRead:(v:boolean)=>{failRead=v;},calls:()=>calls};
 }
 const apply=(state:SchedulesState|null,command:SchedulesCommand,actor:Actor=owner,at=T0)=>applySchedules(state,command,actor,{observedAt:at}).value;
 const create=(over:Record<string,unknown>={}):SchedulesCommand=>({type:'create-schedule',scheduleId:'schedule-a',kind:'briefing',minute:480,offset:540,budget:{runs:2},...over} as SchedulesCommand);
+
+async function workHost(t:test.TestContext,f:Awaited<ReturnType<typeof setupWithStore>>,options:{store?:Store<Mission>;browserAdapter?:BrowserAdapter;authenticated?:boolean;runtime?:WorkRuntime}={}){
+ const secret='a'.repeat(64),server=createWorkbench(options.store??f.store,f.root,{...(options.runtime?{runtime:options.runtime}:{connections:f.m}),artifacts:f.artifacts,scheduleIntervalMs:0,browserAdapter:options.browserAdapter,daemonSecret:options.authenticated===false?undefined:secret});
+ const listening=once(server,'listening',{signal:t.signal});server.listen(0,'127.0.0.1');await listening;
+ const base='http://127.0.0.1:'+(server.address() as {port:number}).port;
+ t.after(()=>{server.close();server.closeAllConnections();});
+ const relay=createClientService({origin:base,secret,htmlCandidates:[],settingsFile:join(f.root,'notifications.json'),version:'fixture',stopCore:async()=>{},startCore(){},requestTimeoutMs:4000});
+ t.after(()=>relay.close());
+ const direct=(path:string,init:RequestInit={})=>{
+  const url=new URL(path,base),request={...init,signal:AbortSignal.any([t.signal,AbortSignal.timeout(4000),...(init.signal?[init.signal]:[])])};
+  return options.authenticated===false?fetch(url,request):authenticatedFetch(url,request,secret);
+ };
+ const relayRequest=async(message:Record<string,unknown>)=>{
+  const [client,socket]=duplexPair(),reader=createInterface({input:client});relay.handle(socket as unknown as Socket);
+  try{
+   const reply=once(reader,'line',{signal:AbortSignal.any([t.signal,AbortSignal.timeout(4500)])});
+   client.write(JSON.stringify({id:randomUUID(),...message})+'\n');
+   return JSON.parse((await reply)[0]);
+  }finally{reader.close();client.end();}
+ };
+ const request=async(path:string,payload?:unknown)=>{
+  if(options.authenticated===false){
+   const response=await direct(path,payload===undefined?{}:{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});
+   return {status:response.status,body:await response.json()};
+  }
+  const reply=await relayRequest({method:'POST',path:'/protocol/request',body:JSON.stringify({version:1,requestId:randomUUID(),generation:0,kind:payload===undefined?'query':'command',path,payload})});
+  const envelope=JSON.parse(reply.body);return {status:envelope.status,body:envelope.payload};
+ };
+ const count=async()=>{const reply=await relayRequest({method:'GET',path:'/host/work-count',origin:'host'});assert.equal(reply.status,200,JSON.stringify(reply.error??reply.body));const body=JSON.parse(reply.body);assert.deepEqual(Object.keys(body),['count']);assert.ok(Number.isSafeInteger(body.count)&&body.count>=0);return body.count;};
+ return {server,base,request,relayRequest,count,direct};
+}
+
+function holdStage(t:test.TestContext){
+ const gate=new EventEmitter();let opened=false;
+ const entered=once(gate,'entered',{signal:t.signal});void entered.catch(()=>{});
+ return {entered,open(){opened=true;gate.emit('open');},async wait(){if(opened)return;const proceed=once(gate,'open',{signal:t.signal});gate.emit('entered');await proceed;}};
+}
+
+test('host count stays at one through the answer-to-Work handover',{timeout:10000},async t=>{
+ const answer=holdStage(t),handover=holdStage(t),settingsRead=holdStage(t),starting=holdStage(t),finalRead=holdStage(t),execution=holdStage(t),f=await setup(t,undefined,execution.wait,answer.wait);
+ let outcomeWritten=false;
+ const store=new Proxy(f.store,{get(target,key){
+  if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{if(!input.commandId.startsWith('assistant-outcome:'))return target.commit(input);await handover.wait();const result=await target.commit(input);outcomeWritten=true;return result;};
+  if(key==='load')return async(id:string)=>{if(outcomeWritten&&id===segmentId(1))await finalRead.wait();return target.load(id);};
+  const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+ }});
+ const commit=f.store.commit.bind(f.store);
+ const loadSettings=f.settings.load.bind(f.settings);
+ t.mock.method(f.settings,'load',async(scope:string)=>{if(outcomeWritten)await settingsRead.wait();return loadSettings(scope);});
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.commandId.startsWith('monthly-reserve:'))await starting.wait();
+  return commit(input);
+ });
+ const host=await workHost(t,f,{store});
+ assert.equal(await host.count(),0,'idle');
+ f.queueWork('Held Work');
+ const send=host.request('/assistant/messages',{commandId:'count-turn',segment:1,expectedRevision:0,text:'Sort my receipts'});
+ void send.catch(()=>{});
+ try{
+  await Promise.race([answer.entered,send.then(()=>assert.fail('Send completed before the answer'))]);
+  assert.equal(await host.count(),1,'answering turn');answer.open();
+  await Promise.race([handover.entered,send.then(()=>assert.fail('Send completed before the handover'))]);
+  assert.equal(await host.count(),1,'settled answer before Work dispatch');handover.open();
+  await Promise.race([Promise.all([finalRead.entered,settingsRead.entered]),send.then(()=>assert.fail('Send completed before the settings read was held'))]);
+  assert.equal(await host.count(),1,'the Work handover counts once before the answer returns');
+  finalRead.open();
+  assert.equal((await send).body.turn.outcome.run.status,'requested');
+  assert.equal(await host.count(),1,'the answer returned while the Work is still waiting on settings');
+  settingsRead.open();await starting.entered;
+  assert.equal(await host.count(),1,'overlapping turn and occupied slot count once');
+  starting.open();
+  await execution.entered;
+  assert.equal(await host.count(),1,'running Work after the handover');
+ }finally{answer.open();handover.open();settingsRead.open();finalRead.open();starting.open();execution.open();}
+ assert.deepEqual(await host.server.drain(),{status:'drained',timedOut:false});
+});
+
+test('host count includes independent browser reads and clears the slot on successful Work',{timeout:10000},async t=>{
+ const reservation=holdStage(t),execution=holdStage(t),initialRead=holdStage(t),browser=holdStage(t),overlap=holdStage(t),replay=holdStage(t),cleanup=holdStage(t),answer=holdStage(t),f=await setup(t,undefined,execution.wait,answer.wait),address='https://example.com/';
+ let browserGate=browser;
+ const commandId='same-prospective-work-id',workId=assistantWorkId(assistantTurnId(ownerMessageId(commandId)));
+ const host=await workHost(t,f,{browserAdapter:{async read(){await browserGate.wait();return {address,title:'Fixture',blocks:[],fields:[]};}}});
+ const add=(workId:string,expectedRevision:number)=>f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision,workId,title:workId,budget:8});
+ const read=await add('browser-work',1),work=await add(workId,read.revision);
+ const readState=f.store.readState.bind(f.store);let firstRead=true;
+ t.mock.method(f.store,'readState',async(id?:string)=>{if(firstRead&&id==='intake'){firstRead=false;await initialRead.wait();}return readState(id);});
+ const input={missionId:'intake',workId:'browser-work',readId:'independent',address};
+ const capture=host.server.browserSessions.capture(input);
+ void capture.catch(()=>{});
+ try{
+  await Promise.race([initialRead.entered,capture.then(()=>assert.fail('Read completed before its initial lookup was held'))]);
+  assert.equal(await host.count(),1,'independent browser read during its initial lookup');initialRead.open();
+  await Promise.race([browser.entered,capture.then(()=>assert.fail('Read completed before its adapter was held'))]);
+  assert.equal(await host.count(),1,'independent browser read');
+ }finally{initialRead.open();browser.open();}
+ const captured=await capture;assert.equal(captured.status,'committed');assert.ok(captured.revision>work.revision);
+ assert.equal(await host.count(),0,'completed browser read');
+ const lookup=f.store.lookupOperation.bind(f.store);
+ t.mock.method(f.store,'lookupOperation',async(operation:Parameters<typeof lookup>[0])=>{
+  if(operation.commandId.startsWith('assistant-browser:'))await replay.wait();
+  return lookup(operation);
+ });
+ const replayed=host.server.browserSessions.capture(input);void replayed.catch(()=>{});
+ try{
+  await Promise.race([replay.entered,replayed.then(()=>assert.fail('Stored read replay was not held'))]);
+  assert.equal(await host.count(),0,'stored read replay');
+ }finally{replay.open();}
+ assert.equal((await replayed).status,'replayed');
+ const commit=f.store.commit.bind(f.store);
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.commandId.startsWith('monthly-reserve:'))await reservation.wait();
+  return commit(input);
+ });
+ const run=host.request('/missions/intake/run',{commandId:'count-work',expectedRevision:captured.revision,workId});
+ void run.catch(()=>{});
+ try{
+  await Promise.race([reservation.entered,run.then(()=>assert.fail('Run completed before budget reservation'))]);
+  assert.equal(await host.count(),1,'standalone Work before its budget reservation commits');reservation.open();
+  await Promise.race([execution.entered,run.then(()=>assert.fail('Run completed before its executor was held'))]);
+  assert.equal(await host.count(),1,'standalone running Work');
+  browserGate=overlap;
+  const concurrentRead=host.server.browserSessions.capture({...input,readId:'concurrent'});void concurrentRead.catch(()=>{});
+  await Promise.race([overlap.entered,concurrentRead.then(()=>assert.fail('Concurrent read completed before its adapter was held'))]);
+  assert.equal(await host.count(),2,'independent browser read adds to an occupied slot');
+  overlap.open();assert.equal((await concurrentRead).status,'committed');
+  const send=host.request('/assistant/messages',{commandId,segment:1,expectedRevision:0,text:'Hello'});
+  void send.catch(()=>{});
+  await Promise.race([answer.entered,send.then(()=>assert.fail('Send completed before its answer was held'))]);
+  assert.equal(await host.count(),2,'unrelated Work and turn with matching prospective IDs');
+  answer.open();assert.equal((await send).body.turn.status,'answered');
+ }finally{reservation.open();overlap.open();answer.open();execution.open();}
+ assert.equal((await run).body.status,'settled');assert.equal(await host.count(),0,'completed Work');
+ browserGate=cleanup;
+ const interrupted=host.server.browserSessions.capture({missionId:'intake',workId:'browser-work',readId:'interrupted',address});
+ void interrupted.catch(()=>{});
+ try{
+  await cleanup.entered;host.server.browserSessions.beginDrain();await assert.rejects(interrupted);
+  assert.equal(await host.count(),1,'browser adapter cleanup still in progress');
+ }finally{cleanup.open();}
+ await host.server.browserSessions.drain();assert.equal(await host.count(),0,'browser adapter cleanup finished');
+});
+
+test('only the host origin can ask the relay for the work count',{timeout:10000},async t=>{
+ const f=await setup(t),host=await workHost(t,f),unauthenticated=await workHost(t,f,{authenticated:false});
+ const countCalls:string[]=[];
+ host.server.prependListener('request',(req)=>{if(req.url==='/host/work-count')countCalls.push(req.url);});
+ const request={method:'GET',path:'/host/work-count'};
+ for(const origin of [undefined,'page','massion://app']){
+  const rejected=await host.relayRequest({...request,origin});
+  assert.equal(rejected.error?.code,'path','page request refused by the relay');
+ }
+ assert.equal((await host.relayRequest({...request,origin:'host',method:'POST'})).error?.code,'method');
+ assert.equal((await host.relayRequest({...request,origin:'host',body:'{}'})).error?.code,'method');
+ assert.equal((await host.relayRequest({...request,origin:'host',path:request.path+'?x=1'})).error?.code,'path');
+ const nested=await host.relayRequest({method:'POST',path:'/protocol/request',origin:'host',body:JSON.stringify({version:1,requestId:'page',generation:0,kind:'query',path:request.path,origin:'host'})});
+ assert.equal(nested.status,403,'page protocol envelope refused by the core');
+ assert.deepEqual(JSON.parse(nested.body).payload,{});
+ assert.deepEqual(countCalls,[],'page requests never reach the direct core route');
+ assert.equal((await unauthenticated.relayRequest({...request,origin:'host'})).error?.code,'upstream');
+ const direct=await fetch(unauthenticated.base+request.path,{headers:{'X-Massion-Request-Origin':'host'},signal:AbortSignal.any([t.signal,AbortSignal.timeout(4000)])});
+ assert.equal(direct.status,403,'the core refuses the host marker without configured authentication');
+ assert.deepEqual(await direct.json(),{});
+ const withoutOrigin=await host.direct(request.path);
+ assert.equal(withoutOrigin.status,403,'the authenticated core requires the host origin marker');
+ assert.deepEqual(await withoutOrigin.json(),{});
+ assert.equal(await host.count(),0);
+ assert.equal(countCalls.length,2);
+});
+
+for(const first of ['stale','current'] as const)test(`configured Work admits the current revision with the ${first} request first`,{timeout:10000},async t=>{
+ const firstRead=holdStage(t),execution=holdStage(t),f=await setup(t);
+ const workId='same-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ const load=f.store.load.bind(f.store);let firstRuntimeRead=true;
+ const store=new Proxy(f.store,{get(target,key){
+  if(key==='load')return async(id:string)=>{const snapshot=await load(id);if(id==='intake'&&firstRuntimeRead){firstRuntimeRead=false;await firstRead.wait();}return snapshot;};
+  const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+ }});
+ const calls:Parameters<typeof fixtureOptions>[1]=[],options=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.work)await execution.wait();});
+ const runtime=new ConfiguredTextRuntime(store,{...options,authorization:{...options.authorization!,scope:'local'}}),host=await workHost(t,f,{runtime});
+ const run=(revision:'stale'|'current')=>{
+  const request=host.request('/missions/intake/run',{commandId:revision,expectedRevision:work.revision-Number(revision==='stale'),workId});
+  void request.catch(()=>{});return request;
+ };
+ const firstRun=run(first);let secondRun:ReturnType<typeof run>|undefined;
+ const assertConflict=async(request:ReturnType<typeof run>)=>{const reply=await request;assert.equal(reply.status,409);assert.deepEqual(reply.body.diagnostics.map((d:{code:string})=>d.code),['revision_conflict']);};
+ try{
+  await Promise.race([firstRead.entered,firstRun.then(()=>assert.fail('First request did not reach configured validation'))]);
+  assert.equal(await host.count(),1);
+  secondRun=run(first==='stale'?'current':'stale');
+  const current=first==='current'?firstRun:secondRun,stale=first==='stale'?firstRun:secondRun;
+  if(first==='current'){await assertConflict(stale);firstRead.open();}
+  await Promise.race([execution.entered,current.then(reply=>assert.fail('Current request ended before execution: '+JSON.stringify(reply.body.diagnostics)))]);
+  if(first==='stale'){firstRead.open();await assertConflict(stale);}
+  assert.equal(await host.count(),1,'the current request still owns the slot');
+  execution.open();assert.equal((await current).body.status,'settled');
+  assert.equal(await host.count(),0);
+ }finally{firstRead.open();execution.open();await Promise.allSettled([firstRun,secondRun]);}
+});
+
+for(const kind of ['configured','selectable'] as const)test(`a throwing admission callback clears the ${kind} Work slot`,{timeout:10000},async t=>{
+ const execution=holdStage(t),f=await setup(t,undefined,execution.wait),calls:Parameters<typeof fixtureOptions>[1]=[];
+ const options=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.work)await execution.wait();});
+ const catalog=new ConnectionCatalog(['executor','verifier'].map(model=>({id:model,label:model,backend:'model-provider',providerKind:'compatible',protocol:'openai-chat-completions/v1',model,endpoint:manifest.connections[0]!.baseUrl+'chat/completions',revision:'1',enabled:true,auth:{method:'none'},capabilities:['text-output'],usage:{inputTokens:'reported',outputTokens:'reported',cost:'unknown'},limits:{maxInputBytes:32768,maxOutputTokens:64,maxResponseBytes:32768,timeoutMs:4000}})),[chatProfileFactory({mode:'local-http-mock',transport:f.transport})]);
+ const permissions=catalog.list().map(p=>({profileId:p.id,configHash:p.configHash}));
+ const runtime=kind==='configured'?new ConfiguredTextRuntime(f.store,{...options,authorization:{...options.authorization!,scope:'local'}}):new SelectableTextRuntime(f.store,catalog,[{id:'grant',scope:'local',mode:'mock-http',executor:permissions,verifier:permissions,maxOutputTokensPerCall:4}],f.artifacts);
+ const choice=kind==='selectable'?{executorProfileId:'executor',verifierProfileId:'verifier',authorizationId:'grant',outputTokenCap:4}:undefined;
+ const host=await workHost(t,f,{runtime}),product=new ProductService(f.store,undefined,runtime),workId='callback-work';
+ const work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ const failure=new Error('Injected admission callback failure');
+ await assert.rejects(product.run('intake',workId,'throwing-callback',work.revision,choice,undefined,undefined,()=>{
+  assert.equal(runtime.activeWorkKey(),'intake\0'+workId);throw failure;
+ }),failure);
+ assert.equal(await host.count(),0);
+ assert.equal(calls.length+f.calls(),0);
+ const next=product.run('intake',workId,'after-callback',work.revision,choice);void next.catch(()=>{});
+ try{
+  await Promise.race([execution.entered,next.then(result=>assert.fail('Next run ended before execution: '+result.reason))]);
+  assert.equal(await host.count(),1);
+ }finally{execution.open();await Promise.allSettled([next]);}
+ assert.equal((await next).status,'settled');
+ assert.equal(await host.count(),0);
+});
+
+for(const first of ['fixture','Work'] as const)test(`the fixture and new Work run together with ${first} first`,{timeout:10000},async t=>{
+ const fixture=holdStage(t),execution=holdStage(t),f=await setup(t,undefined,execution.wait),commit=f.store.commit.bind(f.store);
+ const workId='fixture-parallel-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
+ const stopFixture='Stop fixture at its first write';
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.id.startsWith('growth-')){await fixture.wait();throw new DomainError(stopFixture);}
+  return commit(input);
+ });
+ const host=await workHost(t,f);
+ const starts={fixture:()=>host.request('/fixture-run',{}),Work:()=>host.request('/missions/intake/run',{commandId:'run-'+workId,expectedRevision:work.revision,workId})};
+ const holds={fixture,Work:execution},second=first==='fixture'?'Work':'fixture';
+ const firstRun=starts[first]();void firstRun.catch(()=>{});let secondRun:typeof firstRun|undefined;
+ try{
+  await Promise.race([holds[first].entered,firstRun.then(reply=>assert.fail(first+' ended before its hold: '+reply.status))]);
+  assert.equal(await host.count(),1);
+  const next=starts[second]();secondRun=next;void next.catch(()=>{});
+  await Promise.race([holds[second].entered,next.then(reply=>assert.fail(second+' ended before its hold: '+reply.status+' '+JSON.stringify(reply.body.diagnostics??reply.body.error)))]);
+  assert.equal(await host.count(),2);
+ }finally{fixture.open();execution.open();await Promise.allSettled([firstRun,secondRun]);}
+ const example=await (first==='fixture'?firstRun:secondRun),regular=await (first==='Work'?firstRun:secondRun);
+ assert.deepEqual([example?.status,example?.body.error],[400,stopFixture]);
+ assert.equal(regular?.body.status,'settled');
+ assert.equal(await host.count(),0);
+});
+
+test('a direct Work activation stays on the feed that reserved its budget',{timeout:10000},async t=>{
+ const f=await setup(t),other=new InMemoryStore<Mission>();
+ const workId='feed-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ for(const {aggregateId:id,commandId,expectedRevision,fingerprint,value,events,outbox} of f.store.inspect()){
+  assert.equal((await other.commit({id,commandId,expectedRevision,fingerprint,value,events,outbox})).status,'committed');
+ }
+ const commit=f.store.commit.bind(f.store),commandId='activation-feed';
+ t.mock.method(f.store,'commit',(input:Parameters<typeof commit>[0])=>input.commandId===commandId?other.commit(input):commit(input));
+ const calls:Parameters<typeof fixtureOptions>[1]=[],options=fixtureOptions(f.artifacts,calls);
+ const runtime=new ConfiguredTextRuntime(f.store,{...options,authorization:{...options.authorization!,scope:'local'}});
+ const result=runtime.run('intake',workId,commandId,work.revision);
+ await result.catch(()=>{});
+ assert.equal((await other.load('intake'))!.value.works[0]!.runtimeRun,undefined);
+ await assert.rejects(result,error=>error instanceof RunAdmissionUnknownError&&error.cause instanceof FeedAdmissionError);
+ assert.equal(calls.length,0);
+});
+
+test('startup resumes the saved Work while the built-in fixture is running',{timeout:10000},async t=>{
+ const f=await setup(t),startup=holdStage(t),fixture=holdStage(t),execution=holdStage(t),commit=f.store.commit.bind(f.store),load=f.store.load.bind(f.store);
+ const messageId=ownerMessageId('checkpoint'),turnId=assistantTurnId(messageId),workId=assistantWorkId(turnId),runId='before-restart';
+ const message={id:messageId,ordinal:1,actorId:'local-owner',role:'owner' as const,turnId:null,text:'Checkpoint'};
+ const app=new Application(f.store,[{id:ASSISTANT_ACTOR_ID,roles:['assistant']}]);
+ const work=await app.dispatch({missionId:'intake',actorId:ASSISTANT_ACTOR_ID,commandId:'admit-checkpoint',expectedRevision:1,command:{type:'admit-work',workId,title:'Checkpoint',budget:80,team:memberProcedures(null,'assistant'),assistantSource:{segmentId:segmentId(1),turnId,messageId,messageHash:hash(message),message,representative:{provider:'fixture',model:'producer'},memberId:'assistant'}}});
+ assert.equal(work.status,'committed');
+ const calls:Parameters<typeof fixtureOptions>[1]=[],config=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.teamPlanning)await execution.wait();});
+ const options={...config,authorization:{...config.authorization!,scope:'local'}};
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.id.startsWith('growth-'))await fixture.wait();
+  const result=await commit(input);
+  if(input.commandId===runId)throw new CommitOutcomeUnknownError(input);
+  return result;
+ });
+ await assert.rejects(new ConfiguredTextRuntime(f.store,options).run('intake',workId,runId,work.revision),{name:'RunUnsettledError'});
+ assert.equal(calls.length,0);
+ const original=(await load('intake'))!.value.works[0].runtimeRun.ownership,previousHost='host:'+randomUUID();
+ let startupRead=true;
+ t.mock.method(f.store,'load',async(id:string)=>{
+  const snapshot=await load(id);
+  if(id==='intake'){
+   if(startupRead){startupRead=false;await startup.wait();}
+   snapshot!.value.works[0].runtimeRun.ownership.hostSessionId=previousHost;
+  }
+  return snapshot;
+ });
+ const runtime=new ConfiguredTextRuntime(f.store,options),resume=runtime.resume.bind(runtime),outcome=new EventEmitter();
+ const resumed=once(outcome,'settled',{signal:t.signal}).then(([result])=>result as RuntimeResult);void resumed.catch(()=>{});
+ t.mock.method(runtime,'resume',async(...args:Parameters<typeof resume>)=>{
+  try{const result=await resume(...args);outcome.emit('settled',result);return result;}
+  catch(error){outcome.emit('error',error);throw error;}
+ });
+ const host=await workHost(t,f,{runtime});await startup.entered;
+ const example=host.request('/fixture-run',{});void example.catch(()=>{});
+ try{
+  await Promise.race([fixture.entered,example.then(()=>assert.fail('Fixture completed before its first write'))]);
+  assert.equal(await host.count(),1,'fixture alone while startup reads the checkpoint');
+  const duplicate=await host.request('/fixture-run',{});
+  assert.equal(duplicate.status,409);
+  assert.equal(duplicate.body.error,'A fixture is already running; observe its state before starting another');
+  startup.open();
+  await Promise.race([execution.entered,resumed.then(result=>assert.fail('Saved Work ended before execution: '+result.reason))]);
+  assert.equal(await host.count(),2,'fixture and resumed Work are counted independently');
+  execution.open();
+  assert.equal((await resumed).status,'settled');
+  const checkpoint=(await load('intake'))!.value.works[0].runtimeRun;
+  assert.equal(checkpoint.id,runId);
+  assert.equal(checkpoint.resumptions.length,1);
+  assert.equal(checkpoint.resumptions[0].deadlineAt,original.deadlineAt);
+  assert.equal(await host.count(),1,'fixture is still running after the saved Work ends');
+ }finally{startup.open();execution.open();fixture.open();await Promise.allSettled([example,resumed]);}
+ assert.equal((await example).status,201);
+ assert.equal(await host.count(),0);
+});
+
+for(const read of ['operation lookup','routing guard'] as const)test(`a transient ${read} before activation submission leaves the slot available`,{timeout:10000},async t=>{
+ const f=await setup(t),commit=f.store.commit.bind(f.store),lookup=f.store.lookupOperation.bind(f.store),load=f.store.load.bind(f.store);
+ const commandId='before-activation-write',workId='before-activation-work';
+ const work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
+ let reserved=false,failed=false,submitted=false;
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.commandId===commandId)submitted=true;
+  const result=await commit(input);
+  if(input.commandId.startsWith('monthly-reserve:'))reserved=true;
+  return result;
+ });
+ const failAfterReservation=()=>{if(reserved&&!failed){failed=true;throw new Error('Injected pre-write read outage');}};
+ if(read==='operation lookup')t.mock.method(f.store,'lookupOperation',async(input:Parameters<typeof lookup>[0])=>{if(input.commandId===commandId)failAfterReservation();return lookup(input);});
+ else t.mock.method(f.store,'load',async(id:string)=>{if(id===MEMBERS_ID)failAfterReservation();return load(id);});
+ const host=await workHost(t,f),input={expectedRevision:work.revision,workId};
+ const rejected=await host.request('/missions/intake/run',{commandId,...input});
+ assert.equal(failed,true);assert.equal(submitted,false);
+ assert.equal(f.m.activeWorkKey(),undefined,'a failed read submitted no activation and left no retained slot');
+ assert.equal(rejected.status,503);
+ assert.equal(rejected.body.outcome,'unknown');
+ assert.equal((await host.request('/fixture-run',{})).status,201);
+ const current=(await f.store.load('intake'))!;
+ assert.equal((await host.request('/missions/intake/run',{commandId:'retry-before-activation',workId,expectedRevision:current.revision})).body.status,'settled');
+});
+
+test('a lost activation answer stays HTTP 503 when the revision advances',{timeout:10000},async t=>{
+ const f=await setup(t),commit=f.store.commit.bind(f.store),commandId='lost-unapplied-write',workId='unapplied-work';
+ const work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
+ let submitted=false;
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.commandId===commandId){submitted=true;await f.product.admit('intake',{commandId:'advance-intake',expectedRevision:work.revision,workId:'next-work',title:'Next Work',budget:8});throw new CommitOutcomeUnknownError(input);}
+  return commit(input);
+ });
+ const host=await workHost(t,f);
+ const outcome=await host.request('/missions/intake/run',{commandId,expectedRevision:work.revision,workId});
+ assert.equal(submitted,true);
+ assert.equal(outcome.status,503);
+ assert.equal(outcome.body.outcome,'unknown');
+ assert.equal(await host.count(),0,'the slot clears when the run ends');
+ assert.equal((await host.request('/fixture-run',{})).status,201);
+ const current=(await f.store.load('intake'))!;
+ assert.equal((await host.request('/missions/intake/run',{commandId:'run-next-work',expectedRevision:current.revision,workId:'next-work'})).body.status,'settled');
+});
+
+for(const retained of [true,false])test('host count stays numeric after a lost activation answer, readback '+(retained?'available':'unavailable'),{timeout:10000},async t=>{
+ const readback=holdStage(t),f=await setup(t),commit=f.store.commit.bind(f.store),load=f.store.load.bind(f.store);
+ const commandId='count-activation',workId='activation-work';
+ const work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Check activation ownership',budget:8});
+ let lostReply=false;
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  const result=await commit(input);
+  if(input.commandId!==commandId)return result;
+  assert.equal(result.status,'committed');lostReply=true;throw new CommitOutcomeUnknownError(input);
+ });
+ t.mock.method(f.store,'load',async(id:string)=>{
+  if(lostReply&&id==='intake'){
+   lostReply=false;await readback.wait();
+   if(!retained)throw new Error('Injected ownership read outage');
+  }
+  return load(id);
+ });
+ const host=await workHost(t,f);
+ const run=host.request('/missions/intake/run',{commandId,expectedRevision:work.revision,workId});void run.catch(()=>{});
+ try{
+  await Promise.race([readback.entered,run.then(()=>assert.fail('Run completed before activation readback'))]);
+  assert.equal(await host.count(),1,'readback is part of the running Work');
+ }finally{readback.open();}
+ const outcome=await run;
+ assert.equal(outcome.status,503);
+ assert.equal(outcome.body.outcome,retained?'admitted-unsettled':'unknown');
+ if(retained)assert.equal(outcome.body.snapshot.value.works[0].runtimeRun.id,commandId);
+ assert.equal(await host.count(),0,'the run has ended');
+ assert.equal((await host.request('/fixture-run',{})).status,201);
+ assert.deepEqual(await host.server.drain(),{status:'unsettled',timedOut:false});
+ assert.equal(f.calls(),0,'readback never dispatches the provider');
+});
+
+test('the host counts a running Work backed by SurrealStore and clears the count when it ends',{timeout:10000,skip:!process.env.SURREAL_TEST_RUNTIME},async t=>{
+ const execution=holdStage(t),{store}=await growthStore(true,t.signal);
+ const f=await setupWithStore(t,store,undefined,execution.wait),host=await workHost(t,f);
+ const workId='durable-count',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Durable Work',budget:8});
+ assert.equal(await host.count(),0);
+ const run=host.request('/missions/intake/run',{commandId:'run-'+workId,expectedRevision:work.revision,workId});void run.catch(()=>{});
+ try{
+  await Promise.race([execution.entered,run.then(()=>assert.fail('Work completed before reaching the held executor'))]);
+  assert.equal(await host.count(),1);
+ }finally{execution.open();}
+ assert.equal((await run).body.status,'settled');
+ assert.equal(await host.count(),0);
+});
+
+test('a competing message does not count before its write or during conflict replay',{timeout:10000},async t=>{
+ const pendingWrite=holdStage(t),replayRead=holdStage(t),answer=holdStage(t),f=await setup(t,undefined,undefined,answer.wait),host=await workHost(t,f);
+ const commit=f.store.commit.bind(f.store),load=f.store.load.bind(f.store);let replaying=false;
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.commandId!=='losing-turn')return commit(input);
+  await pendingWrite.wait();const result=await commit(input);assert.equal(result.status,'conflict');replaying=true;return result;
+ });
+ t.mock.method(f.store,'load',async(id:string)=>{if(replaying&&id===segmentId(1))await replayRead.wait();return load(id);});
+ const send=(commandId:string)=>host.request('/assistant/messages',{commandId,segment:1,expectedRevision:0,text:commandId});
+ const loser=send('losing-turn');void loser.catch(()=>{});let winner:ReturnType<typeof send>|undefined;
+ try{
+  await Promise.race([pendingWrite.entered,loser.then(()=>assert.fail('Competing message did not reach its held write'))]);
+  assert.equal(await host.count(),0,'a write awaiting acceptance does not count');
+  winner=send('winning-turn');void winner.catch(()=>{});
+  await Promise.race([answer.entered,winner.then(()=>assert.fail('Winning message did not reach its held answer'))]);
+  pendingWrite.open();
+  await Promise.race([replayRead.entered,loser.then(()=>assert.fail('Conflict replay was not held'))]);
+  assert.equal(await host.count(),1,'the definite conflict is excluded during replay lookup');
+  replayRead.open();assert.equal((await loser).status,409);
+  answer.open();assert.equal((await winner).body.turn.status,'answered');
+  assert.equal(f.calls(),1);
+ }finally{pendingWrite.open();replayRead.open();answer.open();await Promise.allSettled([loser,winner]);}
+});
+
+for(const end of ['failure','cancellation','exception'] as const)test(`the run slot clears after ${end}`,{timeout:10000},async t=>{
+ const held=holdStage(t),f=await setup(t,undefined,async()=>{await held.wait();if(end==='failure')return 'length';});
+ const workId='terminal-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Check terminal run',budget:8});
+ if(end==='exception'){
+  const commit=f.store.commit.bind(f.store);
+  t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+   if(input.commandId.startsWith('monthly-reserve:')){await held.wait();throw new Error('Injected reservation exception');}
+   return commit(input);
+  });
+ }
+ const host=await workHost(t,f),run=host.request('/missions/intake/run',{commandId:'count-'+end,expectedRevision:work.revision,workId});void run.catch(()=>{});
+ try{
+  await Promise.race([held.entered,run.then(()=>assert.fail('Run completed before its terminal condition'))]);
+  assert.equal(await host.count(),1,'slot held before '+end);
+  if(end==='cancellation'){
+   const current=(await f.store.load('intake'))!;
+   const cancelled=await host.request('/missions/intake/commands',{commandId:'cancel-count-work',expectedRevision:current.revision,command:{type:'cancel',workId}});
+   assert.equal(cancelled.body.status,'committed');
+  }
+ }finally{held.open();}
+ const outcome=await run;
+ if(end==='exception')assert.equal(outcome.status,500);
+ if(end==='failure'){
+  assert.equal(outcome.body.status,'blocked');
+  assert.equal(outcome.body.snapshot.value.works[0].effects[0].status,'failed');
+ }
+ if(end==='cancellation')assert.equal(outcome.body.status,'cancelled');
+ assert.equal(await host.count(),0,'slot cleared after '+end);
+});
+
+test('a member turn counts only once the answer is pending',{timeout:10000},async t=>{
+ const used=holdStage(t),answer=holdStage(t),f=await setup(t,undefined,undefined,answer.wait),host=await workHost(t,f),members=new MembersService(f.store,()=>'intake');
+ const proposalId=PROPOSAL_PREFIX+'count',decisionId=proposalDecisionId(proposalId),proposer:Actor={id:ASSISTANT_ACTOR_ID,roles:['assistant']};
+ const command={type:'propose-member' as const,decisionId,topic:'Analysis',works:[{title:'First'},{title:'Second'}],count:2};
+ const proposed=applyMembers(null,command,proposer,{observedAt:Date.now()});
+ await f.store.commit({id:MEMBERS_ID,expectedRevision:0,commandId:proposalId,fingerprint:hash({actorId:proposer.id,command}),...proposed,outbox:[]});
+ await members.decide({commandId:'count-member',decisionId,answer:'act',member:{name:'River',shape:'drop'}});
+ const member=admittedMemberId('count-member'),commit=f.store.commit.bind(f.store);
+ assert.equal((await members.member(member))!.admissionOpen,true);
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  const result=await commit(input);
+  if(input.commandId==='assistant-member-use:'+member)await used.wait();
+  return result;
+ });
+ const send=host.request('/assistant/messages',{member,commandId:'count-member-use',segment:1,expectedRevision:0,text:'Hello'});void send.catch(()=>{});
+ try{
+  await Promise.race([used.entered,send.then(()=>assert.fail('Member use was not held'))]);
+  assert.equal(await host.count(),0,'member-use bookkeeping before an answer is pending');used.open();
+  await Promise.race([answer.entered,send.then(()=>assert.fail('Member answer was not held'))]);
+  assert.equal(await host.count(),1,'answering member turn');
+ }finally{used.open();answer.open();}
+ const answered=await send;assert.equal(answered.status,200);assert.equal(answered.body.turn.status,'answered');
+ assert.equal(f.calls(),1);assert.equal(await host.count(),0);
+});
 
 test('slots: the next owner-local minute strictly after now, in the owner offset',()=>{
  assert.equal(nextSlot(480,540,T0-1),T0);assert.equal(nextSlot(480,540,T0),T0+DAY);assert.equal(nextSlot(0,0,Date.UTC(2026,0,1,12)),Date.UTC(2026,0,2));

@@ -187,6 +187,14 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
    if(draining&&method!=='GET'){send(503,{error:'Local host is draining. No new mutation was admitted.',outcome:'rejected',retryable:false});return;}
    if(method==='GET'&&url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'self'; img-src 'self' data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src "+await appDocuments.origin()+"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"});res.end(workbenchPage);return;}
    if(method==='GET'&&url.pathname==='/health'){send(200,{status:'ready',mode:'local-development',provider:'unavailable',fixture:'explicit-development-route-only',osSandbox:confinementStatus()});return;}
+   if(method==='GET'&&url.pathname==='/host/work-count'){
+    if(!authenticate||envelope||req.headers['x-massion-request-origin']!=='host'||req.url!=='/host/work-count'){send(403,{});return;}
+    const active=new Set<string>();
+    const slot=product.runtime?.activeWorkKey();
+    if(slot!==undefined)active.add(slot);
+    for(const chat of [assistant,...memberChats.values()])for(const key of chat.answeringTurnKeys())active.add(key);
+    send(200,{count:active.size+browserSessions.activeReadCount+(running?1:0)});return;
+   }
    if(method==='GET'&&url.pathname==='/providers'){send(200,{providers:product.providers.list(),selection:product.providers.select(['text-output']),runtime:product.runtime?.configuration?.()??null});return;}
    if(method==='GET'&&url.pathname==='/connections'){if(!options.connections)throw new RequestError(503,'Connection setup is not enabled by this host');await options.connections.confirmActivationState();const logins=options.logins?await options.logins.list():undefined;send(200,{...options.connections.list(logins,requestOrigin()),...(logins?{logins}:{})});return;}
    if(method==='GET'&&url.pathname==='/connections/lifecycle'){if(!connectionLifecycle)throw new RequestError(503,'Connection setup is not enabled by this host');if(url.searchParams.size&&url.searchParams.size!==4)throw new RequestError(400,'Exact lifecycle receipt query required');const state=await store.readState(),view=url.searchParams.size?await connectionLifecycle.outcome(Object.fromEntries(url.searchParams)):await connectionLifecycle.read();if(view.feedId!==state.feedId||(await store.readState()).feedId!==state.feedId)throw new FeedAdmissionError();send(200,view);return;}
