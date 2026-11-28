@@ -4,6 +4,11 @@ import type { DatabaseRequestFn } from './database-tls.ts';
 
 const admissionFeed = new AsyncLocalStorage<string>();
 const commitAdmission = new AsyncLocalStorage<() => void>();
+const commitOutcomeUnknown = new AsyncLocalStorage<() => void>();
+/** Observe an ambiguous commit before its ordinary operation lookup. */
+export function withCommitOutcomeObserver<R>(observe: () => void, action: () => R): R {
+  return commitOutcomeUnknown.run(observe, action);
+}
 // 대기열이 끝난 시점에 요청의 변경 가능한 승인 조건을 다시 확인합니다.
 export function withCommitAdmission<R>(check: () => void, action: () => R): R {
   return commitAdmission.run(check, action);
@@ -28,8 +33,6 @@ export interface CommitInput<T> {
   events: readonly unknown[];
   outbox: readonly unknown[];
   notAfter?: number;
-  /** The caller resolves an ambiguous write using its feed and ownership. Not part of the content digest. */
-  reconcileOnUnknown?: false;
   /** Refuses the write unless one other aggregate is at this revision; an absent aggregate counts as revision 0. Not part of the content digest. */
   requires?: { id: string; revision: number };
 }
@@ -214,7 +217,7 @@ function prepare<T>(input: CommitInput<T>): { input: CommitInput<T>; digest: str
     throw new TypeError('requires must name one aggregate id and a nonnegative revision');
   }
   const encoded = canonical(input);
-  const {notAfter:_,requires:__,reconcileOnUnknown:___,...content}=input;
+  const {notAfter:_,requires:__,...content}=input;
   return { input: JSON.parse(encoded), digest: hash(canonical(content)), operationKey: hash(input.commandId), aggregateKey: hash(input.id) };
 }
 /** Validate the entire history without mutating storage or invoking domain commands. */
@@ -897,7 +900,7 @@ export class SurrealStore<T> implements Store<T> {
       return commitResult<T>(result);
     } catch (cause) {
       if(cause instanceof FeedAdmissionError)throw cause;
-      if(input.reconcileOnUnknown===false&&!(cause instanceof StorageQueryError))throw new CommitOutcomeUnknownError(input,cause);
+      if(!(cause instanceof StorageQueryError))commitOutcomeUnknown.getStore()?.();
       // A timeout, disconnect, malformed response, or proxy error may follow a commit.
       // Read operation identity once; never retransmit COMMIT_QUERY automatically.
       try {

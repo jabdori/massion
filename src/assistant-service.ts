@@ -99,8 +99,8 @@ function messageWriteOwnership(prepared:Extract<AssistantTurnInput,{status:'pend
 export class AssistantService {
  readonly #store:Store<any>;readonly #product:ProductService;readonly #connections?:ConnectionWorkbench;readonly #conversation:AssistantConversation;readonly #admission:Application;readonly #clock:()=>number;readonly #timeoutMs:number;readonly #member?:MemberThread;readonly #thread:string;readonly #roster?:MemberRoster;readonly #ownerStore:Store<any>;readonly #ownerConversation:AssistantConversation;readonly #steeringResults=new Map<string,SteerResult>();
  readonly #memoryDeciding=new Map<string,Promise<{status:string}>>();
- #draining=false;#unsettled=false;readonly #controllers=new Set<AbortController>();readonly #tasks=new Set<Promise<unknown>>();readonly #starting=new Map<string,string>();
- readonly #answering=new Set<string>();
+ #draining=false;#unsettled=false;readonly #controllers=new Set<AbortController>();readonly #tasks=new Set<Promise<unknown>>();readonly #starting=new Set<string>();
+ readonly #answering=new Set<string>();readonly #handover=new Set<string>();
  constructor(store:Store<any>,product:ProductService,connections?:ConnectionWorkbench,options:{clock?:()=>number;turnTimeoutMs?:number;member?:MemberThread;members?:MemberRoster;ownerStore?:Store<any>}={}){
   // Steering is the owner's write, so it goes through the host's drain-aware owner store (member-work.md).
   this.#roster=options.members;this.#ownerStore=options.ownerStore??store;
@@ -119,7 +119,7 @@ export class AssistantService {
  }
  #running(w:Mission['works'][number]){return w.assistantSource?.memberId===this.#member?.id&&!!w.runtimeRun&&w.acceptance!=='accepted'&&w.execution==='active';}
  #track<T>(task:Promise<T>):Promise<T>{this.#tasks.add(task);void task.finally(()=>this.#tasks.delete(task)).catch(()=>{});return task;}
- *answeringTurnKeys(){yield* this.#answering;yield* this.#starting.values();}
+ *answeringTurnKeys(){yield* this.#answering;yield* this.#handover;}
  /** Refuses new turns and aborts the in-flight one, which then settles `unknown`. */
  beginDrain(){this.#draining=true;for(const controller of this.#controllers)controller.abort(new HostDrainError());}
  /** Rejects when any turn met an unknown commit, an unknown admission or an unsettled run, so the host exits `unsettled`. */
@@ -221,9 +221,10 @@ export class AssistantService {
   const recorded=await this.#write(n,'assistant-outcome:'+turnId,ASSISTANT_ACTOR_ID,{type:'record-assistant-outcome',turnId,missionId:call.intakeMissionId,work:decided.work,run:decided.run});
   if(recorded&&decided.run.status==='requested'){
    const missionId=decided.intakeMissionId!,workId=assistantWorkId(turnId);
-   this.#starting.set(workId,missionId+'\0'+workId);
+   const key=missionId+'\0'+workId,onAdmission=()=>{this.#handover.delete(key);};
+   this.#starting.add(workId);this.#handover.add(key);
    this.#answering.delete(activity);
-   this.#track(this.#product.run(missionId,workId,assistantRunId(turnId),decided.revision!,decided.groupChoice,ASSISTANT_ACTOR_ID,decided.choice).catch(error=>this.#note(error)).finally(()=>this.#starting.delete(workId)));
+   this.#track(this.#product.run(missionId,workId,assistantRunId(turnId),decided.revision!,decided.groupChoice,ASSISTANT_ACTOR_ID,decided.choice,onAdmission).catch(error=>this.#note(error)).finally(()=>{onAdmission();this.#starting.delete(workId);}));
   }
   return {message,turn:turnView((await this.#load(n))!.value,turnId)};
  }
