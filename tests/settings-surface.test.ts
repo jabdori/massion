@@ -280,15 +280,11 @@ test('a rejected native menu bar save preserves the value and lets the focused s
  assert.equal(retry.attributes.get('aria-checked'),'true');
  assert.equal(retry.disabled,false);
  assert.equal(runInContext('document.activeElement',app.context),retry);
- const error=byId(app,'settings-menu-bar-error');
- assert.ok(error,'the native save failure is announced');
- assert.equal(error.attributes.get('role'),'status');
- assert.equal(error.textContent,copy('ui.settings.menu-bar-save-failed'));
- assert.equal(retry.attributes.get('aria-describedby'),error.id);
+ assert.equal(retry.parentElement!.textContent,copy('ui.settings.menu-bar-item'));
+ assert.equal(retry.attributes.has('aria-describedby'),false);
  await retry.fire('click');await settle();
  assert.equal(attempts,2);
  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false');
- assert.equal(byId(app,'settings-menu-bar-error'),undefined);
 });
 
 test('General keeps notifications usable while menu bar reading or saving is pending',async()=>{

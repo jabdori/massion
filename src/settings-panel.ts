@@ -43,7 +43,7 @@ const settingsLabels=${JSON.stringify(Object.fromEntries(sections.map(([id,label
 const settingsNames=['general','memory','members','devices','connections','usage','apps','improvements','permissions','advanced'];
 const settingsStale={},settingsGen={},settingsPending=new Set(),settingsUnknown=new Set(),settingsMemberUnknown=new Map(),settingsDeviceUnknown=new Map(),settingsConnectionUnknown=new Map();
 let settingsDesktop=null,settingsDesktopGeneration=0,settingsDesktopBusy=false,settingsDesktopSaving=null,settingsDesktopUnknown=false;
-let settingsMenuBarItem=null,settingsMenuBarNeedsRead=true,settingsMenuBarReading=false,settingsMenuBarBusy=false,settingsMenuBarError=false;
+let settingsMenuBarItem=null,settingsMenuBarNeedsRead=true,settingsMenuBarReading=false,settingsMenuBarBusy=false;
 let settingsConnectionLifecycle=null,settingsKeyConnection='',settingsMembers=null,settingsDevices=null,settingsDataEpoch=-1,settingsDataFeed='',settingsDevicePicker=false,settingsActionError='';
 function settingsInvalidate(){settingsDesktop=null;settingsDesktopGeneration++;settingsDataEpoch=-1;settingsUsage=null;settingsConnectionLifecycle=null;settingsKeyConnection='';settingsMembers=null;settingsDevices=null;settingsCatalog=null;settingsApps=null;settingsSkills=null;settingsMission=null;for(const name of settingsNames)settingsGen[name]=(settingsGen[name]||0)+1;if(!$('page-settings').hidden)renderSettings();}
 let settingsUsage=null,settingsBudgetDraft=null,settingsBudgetStatus='';
@@ -159,7 +159,6 @@ async function settingsMenuBarLoad(){
   const value=await window.massionDesktop.getMenuBarItem();
   if(typeof value==='boolean'){settingsMenuBarItem=value;settingsMenuBarNeedsRead=false;}
  }catch{}finally{
-  if(settingsMenuBarNeedsRead)settingsMenuBarError=false;
   settingsMenuBarReading=false;renderSettingsMenuBar();
  }
 }
@@ -170,9 +169,9 @@ async function settingsMenuBarSave(){
   await settingsMenuBarLoad();
   if(settingsMenuBarNeedsRead||settingsMenuBarBusy||settingsMenuBarReading||settingsMenuBarItem===target)return;
  }
- settingsMenuBarBusy=true;settingsMenuBarError=false;renderSettingsMenuBar();
+ settingsMenuBarBusy=true;renderSettingsMenuBar();
  try{settingsMenuBarItem=await window.massionDesktop.saveMenuBarItem(target);}
- catch{settingsMenuBarError=true;settingsMenuBarNeedsRead=true;}
+ catch{settingsMenuBarNeedsRead=true;}
  finally{
   settingsMenuBarBusy=false;
   if(settingsMenuBarNeedsRead)void settingsMenuBarLoad();
@@ -220,10 +219,6 @@ function settingsMenuBarRow(){
  toggle.addEventListener('click',settingsMenuBarSave);
  const row=settingsRow(label,'',toggle);
  if(settingsMenuBarBusy)row.setAttribute('aria-busy','true');
- if(settingsMenuBarError&&!settingsMenuBarReading){
-  const status=element('span',copy('ui.settings.menu-bar-save-failed'));status.id='settings-menu-bar-error';status.setAttribute('role','status');
-  toggle.setAttribute('aria-describedby',status.id);row.children[0].append(status);
- }
  return row;
 }
 function settingsUsageView(){
