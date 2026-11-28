@@ -12,6 +12,7 @@ import {createHostConnections,parseHostManifest} from '../src/host-connections.t
 import {CommitOutcomeUnknownError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
 import type {Store} from '../src/storage.ts';
 import {ProductService} from '../src/product.ts';
+import {Application} from '../src/application.ts';
 import {AssistantService} from '../src/assistant-service.ts';
 import {validateMissionJournalLineage} from '../src/backup-lineage.ts';
 import {DomainError,hash} from '../src/domain.ts';
@@ -24,12 +25,9 @@ import {copy} from '../src/ui-copy.ts';
 import {createClientService} from '../desktop/client-relay.ts';
 import {authenticatedFetch} from '../desktop/auth.ts';
 import {ConfiguredTextRuntime} from '../src/configured-runtime.ts';
-import type {WorkRuntime} from '../src/configured-runtime.ts';
-import {SelectableTextRuntime} from '../src/selectable-runtime.ts';
-import {ConnectionCatalog} from '../src/provider-profiles.ts';
-import type {ModelConnectionProfile} from '../src/provider-profiles.ts';
-import {chatProfileFactory} from '../src/chat-profile-factory.ts';
+import type {RuntimeResult,WorkRuntime} from '../src/configured-runtime.ts';
 import {fixtureOptions} from './support/steering-resume-fixture.ts';
+import {memberProcedures} from '../src/internal-teams.ts';
 import {growthStore} from './support/growth-fixture.ts';
 import type {BrowserAdapter} from '../src/browser-runtime.ts';
 import {MEMBERS_ID,MembersService,applyMembers,admittedMemberId,proposalDecisionId,PROPOSAL_PREFIX} from '../src/members.ts';
@@ -239,67 +237,60 @@ test('only the host origin can ask the relay for the work count',{timeout:10000}
  assert.equal(countCalls.length,2);
 });
 
-for(const kind of ['connection workbench','injected configured runtime','injected selectable runtime'])test(`the built-in fixture and regular Work share the ${kind} slot`,{timeout:10000},async t=>{
- let fixtureDone=false;
- const fixture=holdStage(t),execution=holdStage(t),f=await setup(t,undefined,async()=>{if(fixtureDone)await execution.wait();}),commit=f.store.commit.bind(f.store);
- const workId='fixture-contention',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
+test('startup resumes the saved Work while the built-in fixture is running',{timeout:10000},async t=>{
+ const f=await setup(t),startup=holdStage(t),fixture=holdStage(t),execution=holdStage(t),commit=f.store.commit.bind(f.store),load=f.store.load.bind(f.store);
+ const messageId=ownerMessageId('checkpoint'),turnId=assistantTurnId(messageId),workId=assistantWorkId(turnId),runId='before-restart';
+ const message={id:messageId,ordinal:1,actorId:'local-owner',role:'owner' as const,turnId:null,text:'Checkpoint'};
+ const app=new Application(f.store,[{id:ASSISTANT_ACTOR_ID,roles:['assistant']}]);
+ const work=await app.dispatch({missionId:'intake',actorId:ASSISTANT_ACTOR_ID,commandId:'admit-checkpoint',expectedRevision:1,command:{type:'admit-work',workId,title:'Checkpoint',budget:80,team:memberProcedures(null,'assistant'),assistantSource:{segmentId:segmentId(1),turnId,messageId,messageHash:hash(message),message,representative:{provider:'fixture',model:'producer'},memberId:'assistant'}}});
+ assert.equal(work.status,'committed');
+ const calls:Parameters<typeof fixtureOptions>[1]=[],config=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.teamPlanning)await execution.wait();});
+ const options={...config,authorization:{...config.authorization!,scope:'local'}};
  t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
   if(input.id.startsWith('growth-'))await fixture.wait();
-  return commit(input);
+  const result=await commit(input);
+  if(input.commandId===runId)throw new CommitOutcomeUnknownError(input);
+  return result;
  });
- let runtime:WorkRuntime|undefined,selection;
- if(kind==='injected configured runtime'){
-  const config=fixtureOptions(f.artifacts,[],async(_request,prompt)=>{if(!prompt.artifact&&fixtureDone)await execution.wait();});
-  runtime=new ConfiguredTextRuntime(f.store,{...config,outputTokenCap:4,authorization:{...config.authorization!,scope:'local'}});
- }else if(kind==='injected selectable runtime'){
-  const {connections,authorizations}=f.m.configuration();
-  const profiles=connections.map(({configHash,diagnostics,...profile})=>profile as ModelConnectionProfile);
-  const catalog=new ConnectionCatalog(profiles,[chatProfileFactory({mode:'local-http-mock',transport:f.transport})]);
-  runtime=new SelectableTextRuntime(f.store,catalog,authorizations,f.artifacts);
-  const choice=f.m.resolveDefault((await f.store.load('intake'))!.value);assert.equal(choice.status,'resolved');selection=choice.choice;
- }
- const host=await workHost(t,f,{runtime}),run=host.request('/fixture-run',{});
- const regularWork={expectedRevision:work.revision,workId,selection};
- void run.catch(()=>{});
+ await assert.rejects(new ConfiguredTextRuntime(f.store,options).run('intake',workId,runId,work.revision),{name:'RunUnsettledError'});
+ assert.equal(calls.length,0);
+ const original=(await load('intake'))!.value.works[0].runtimeRun.ownership,previousHost='host:'+randomUUID();
+ let startupRead=true;
+ t.mock.method(f.store,'load',async(id:string)=>{
+  const snapshot=await load(id);
+  if(id==='intake'){
+   if(startupRead){startupRead=false;await startup.wait();}
+   snapshot!.value.works[0].runtimeRun.ownership.hostSessionId=previousHost;
+  }
+  return snapshot;
+ });
+ const runtime=new ConfiguredTextRuntime(f.store,options),resume=runtime.resume.bind(runtime),outcome=new EventEmitter();
+ const resumed=once(outcome,'settled',{signal:t.signal}).then(([result])=>result as RuntimeResult);void resumed.catch(()=>{});
+ t.mock.method(runtime,'resume',async(...args:Parameters<typeof resume>)=>{
+  try{const result=await resume(...args);outcome.emit('settled',result);return result;}
+  catch(error){outcome.emit('error',error);throw error;}
+ });
+ const host=await workHost(t,f,{runtime});await startup.entered;
+ const example=host.request('/fixture-run',{});void example.catch(()=>{});
  try{
-  await Promise.race([fixture.entered,run.then(()=>assert.fail('Fixture completed before its first write'))]);
-  assert.equal(await host.count(),1,'running fixture');
+  await Promise.race([fixture.entered,example.then(()=>assert.fail('Fixture completed before its first write'))]);
+  assert.equal(await host.count(),1,'fixture alone while startup reads the checkpoint');
   const duplicate=await host.request('/fixture-run',{});
   assert.equal(duplicate.status,409);
   assert.equal(duplicate.body.error,'A fixture is already running; observe its state before starting another');
-  const refused=await host.request('/missions/intake/run',{commandId:'during-fixture',...regularWork});
-  assert.ok(refused.body.diagnostics?.some((d:{code:string})=>d.code==='host_busy'),'regular Work sees the fixture in the slot');
- }finally{fixture.open();await Promise.allSettled([run]);}
- const response=await run;assert.equal(response.status,201);assert.equal(response.body.evidenceClass,'fixture');
- assert.equal(await host.count(),0,'completed fixture');
- fixtureDone=true;
- const regular=host.request('/missions/intake/run',{commandId:'after-fixture',...regularWork});void regular.catch(()=>{});
- try{
-  await Promise.race([execution.entered,regular.then(()=>assert.fail('Regular Work completed before its executor was held'))]);
-  assert.equal((await host.request('/fixture-run',{})).status,409,'the fixture sees regular Work in the slot');
- }finally{execution.open();await Promise.allSettled([regular]);}
- assert.equal((await regular).body.status,'settled');
-});
-
-test('Work rechecks the slot after reading settings while a fixture takes it',{timeout:10000},async t=>{
- const settings=holdStage(t),fixture=holdStage(t),f=await setup(t),host=await workHost(t,f);
- const workId='settings-contention',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
- const run=f.m.run.bind(f.m),load=f.settings.load.bind(f.settings),commit=f.store.commit.bind(f.store);let checkingRun=false;
- t.mock.method(f.m,'run',(...args:Parameters<typeof run>)=>{checkingRun=true;return run(...args);});
- t.mock.method(f.settings,'load',async(scope:string)=>{if(checkingRun)await settings.wait();return load(scope);});
- t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{if(input.id.startsWith('growth-'))await fixture.wait();return commit(input);});
- const regular=host.request('/missions/intake/run',{commandId:'run-'+workId,expectedRevision:work.revision,workId});void regular.catch(()=>{});
- let example:ReturnType<typeof host.request>|undefined;
- try{
-  await Promise.race([settings.entered,regular.then(()=>assert.fail('Work did not reach its runtime settings read'))]);
-  example=host.request('/fixture-run',{});void example.catch(()=>{});
-  await Promise.race([fixture.entered,example.then(()=>assert.fail('Fixture did not acquire the slot'))]);
-  settings.open();
-  assert.ok((await regular).body.diagnostics?.some((d:{code:string})=>d.code==='host_busy'),'Work is refused after settings when the fixture has the slot');
-  assert.equal(await host.count(),1,'only the fixture has the slot');
-  assert.equal(f.calls(),0);
- }finally{settings.open();fixture.open();await Promise.allSettled([regular,example]);}
- assert.equal((await example)?.status,201);
+  startup.open();
+  await Promise.race([execution.entered,resumed.then(result=>assert.fail('Saved Work ended before execution: '+result.reason))]);
+  assert.equal(await host.count(),2,'fixture and resumed Work are counted independently');
+  execution.open();
+  assert.equal((await resumed).status,'settled');
+  const checkpoint=(await load('intake'))!.value.works[0].runtimeRun;
+  assert.equal(checkpoint.id,runId);
+  assert.equal(checkpoint.resumptions.length,1);
+  assert.equal(checkpoint.resumptions[0].deadlineAt,original.deadlineAt);
+  assert.equal(await host.count(),1,'fixture is still running after the saved Work ends');
+ }finally{startup.open();execution.open();fixture.open();await Promise.allSettled([example,resumed]);}
+ assert.equal((await example).status,201);
+ assert.equal(await host.count(),0);
 });
 
 for(const read of ['operation lookup','routing guard'] as const)test(`a transient ${read} before activation submission leaves the slot available`,{timeout:10000},async t=>{

@@ -85,13 +85,10 @@ export class RunUnsettledError extends Error {
 export class RunAdmissionUnknownError extends Error {
  readonly runId:string;constructor(runId:string,cause:unknown){super('Runtime admission outcome is unknown. Inspect original durable state; no replay is inferred.',{cause});this.name='RunAdmissionUnknownError';this.runId=runId;}
 }
-export const FIXTURE_RUN_KEY='\0fixture';
 export interface WorkRuntime {
  resume?(missionId:string,workId:string):Promise<RuntimeResult>;
  hasActiveAdmission?():boolean;
  activeWorkKey():string|undefined;
- /** Acquires the same slot as Work, or returns undefined when it is occupied. */
- runFixture<T>(run:()=>Promise<T>):Promise<T|undefined>;
  availability(mission:Mission):{ready:boolean;reason:string};
  /** `activationActorId` is the owner unless the assistant actor starts its own Work (`assistant-run:<turnId>`). */
  run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>;
@@ -210,12 +207,6 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  }
  hasActiveAdmission(){return this.activeWorkKey()!==undefined;}
  activeWorkKey(){return this.#activeWorkKey;}
- async runFixture<T>(run:()=>Promise<T>){
-  if(this.draining)throw new HostDrainError();
-  if(this.hasActiveAdmission())return;
-  this.#activeWorkKey=FIXTURE_RUN_KEY;
-  try{return await run();}finally{this.#activeWorkKey=undefined;}
- }
  private busy(key:string){return this.#activeWorkKey!==undefined&&this.#activeWorkKey!==key;}
  owns(missionId:string,workId:string,runId:string){return this.controllers.get(`${missionId}\0${workId}`)?.runId===runId;}
  interrupt(missionId:string,workId:string){this.controllers.get(`${missionId}\0${workId}`)?.controller.abort();}

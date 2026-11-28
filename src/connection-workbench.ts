@@ -33,7 +33,7 @@ import type {ExecutionAuthorization,ExecutionChoice,ProfilePermission,DefaultRes
 import type {WorkRuntime} from './configured-runtime.ts';
 import {HostDrainError} from './runtime-lifetime.ts';
 import {callTool} from './tool-call.ts';
-import {FIXTURE_RUN_KEY,workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
+import {workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
 import type {TextArtifactStore} from './text-artifacts.ts';
 import {boundedPlainJson} from './bounded-json.ts';
 import {ASSISTANT_CONVERSATION_PREFIX} from './assistant-conversation.ts';
@@ -150,7 +150,7 @@ export class ConnectionWorkbench implements WorkRuntime {
  #runtimeWrites:Promise<unknown>=Promise.resolve();
  readonly #shadowStop=new AbortController();readonly #shadowJobs=new Set<Promise<unknown>>();readonly #discoveryWrites=new Set<{connectionId:string;promise:Promise<void>}>();
  readonly #store:Store<Mission>;readonly #artifacts:TextArtifactStore;readonly #options:ConnectionOptions;#enrolling=false;
- readonly #connections=new Map<string,ConnectionState>();readonly #profiles=new Map<string,{connectionId:string;profile:ModelConnectionProfile}>();#grants:ExecutionAuthorization[]=[];#generation=0;#draining=false;readonly #active=new Map<string,SelectableTextRuntime>();#runningFixture=false;
+ readonly #connections=new Map<string,ConnectionState>();readonly #profiles=new Map<string,{connectionId:string;profile:ModelConnectionProfile}>();#grants:ExecutionAuthorization[]=[];#generation=0;#draining=false;readonly #active=new Map<string,SelectableTextRuntime>();
  #routes:DefaultRoute[]=[];#groups:ModelGroup[]=[];#revoked:string[]=[];readonly #turns=new Set<symbol>();readonly #scope?:string;#revision=0;#updatedAt:string|null=null;#saving=false;#pending=false;#unknown=false;readonly #activationOn=new Set<string>();#routeChoice:RouteChoice|null=null;#routeClosedAt:number|null=null;#activationRevision=0;
  #selectionCommits=0;
  #activationUnknown=false;
@@ -191,14 +191,8 @@ export class ConnectionWorkbench implements WorkRuntime {
  configuration(){const defaultRoutes=this.#routeViews();return {...this.router().configuration(),defaultRoutes,modelGroups:structuredClone(this.#groups),representative:this.#effectiveRepresentative(),selectionRequired:!defaultRoutes.some(r=>r.status==='active')};}
  availability(mission:Mission){return this.router().availability(mission);}
  preflight(snapshot:Snapshot<Mission>,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.#pending||this.#unknown){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return {...result,ready:false,diagnostics:[...result.diagnostics,SETTINGS_BLOCKED]};}if(this.hasActiveAdmission()&&!this.#active.has(`${snapshot.value.id}\0${workId}`)){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return result.ready?hostBusyPreflight(result):result;}return this.router().preflight(snapshot,workId,expectedRevision,choice);}
- hasActiveAdmission(){return this.#runningFixture||this.#active.size>0;}
- activeWorkKey(){return this.#runningFixture?FIXTURE_RUN_KEY:this.#active.keys().next().value;}
- async runFixture<T>(run:()=>Promise<T>){
-  if(this.#draining)throw new HostDrainError();
-  if(this.hasActiveAdmission())return;
-  this.#runningFixture=true;
-  try{return await run();}finally{this.#runningFixture=false;}
- }
+ hasActiveAdmission(){return this.#active.size>0;}
+ activeWorkKey(){return this.#active.keys().next().value;}
  beginDrain(){this.#draining=true;this.#options.stopSecretSources?.();this.#shadowStop.abort();for(const runtime of this.#active.values())runtime.beginDrain();}
  async drain(){this.beginDrain();await Promise.all([...this.#active.values()].map(runtime=>runtime.drain()));await Promise.allSettled([...this.#shadowJobs]);await this.#options.drainSecretSources?.();}
  /** Another host on the same database may have narrowed settings or changed the activation aggregate; stored revisions are checked before admission. */

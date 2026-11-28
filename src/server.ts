@@ -55,7 +55,6 @@ import {RuntimeOwnershipError} from './runtime-lifetime.ts';
 import {searchDocuments,readDocument,readDocumentUsage,DocumentReadError} from './documents.ts';
 import {MAX_REQUEST_BODY_BYTES} from './request-limits.ts';
 import {isCliProvider,InvalidCliModelIdError,RepresentativeProfilePinnedError,type ConnectionWorkbench} from './connection-workbench.ts';
-import {FIXTURE_RUN_KEY} from './configured-runtime.ts';
 import {loadHostStartup,createHostConnections} from './host-connections.ts';
 import {subscriptionCliHost} from './subscription-cli-host.ts';
 import {RecordArtifactError,readBinaryRecordArtifact} from './record-artifact.ts';
@@ -191,10 +190,10 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
    if(method==='GET'&&url.pathname==='/host/work-count'){
     if(!authenticate||envelope||req.headers['x-massion-request-origin']!=='host'||req.url!=='/host/work-count'){send(403,{});return;}
     const active=new Set<string>();
-    const slot=product.runtime?product.runtime.activeWorkKey():running?FIXTURE_RUN_KEY:undefined;
+    const slot=product.runtime?.activeWorkKey();
     if(slot!==undefined)active.add(slot);
     for(const chat of [assistant,...memberChats.values()])for(const key of chat.answeringTurnKeys())active.add(key);
-    send(200,{count:active.size+browserSessions.activeReadCount});return;
+    send(200,{count:active.size+browserSessions.activeReadCount+(running?1:0)});return;
    }
    if(method==='GET'&&url.pathname==='/providers'){send(200,{providers:product.providers.list(),selection:product.providers.select(['text-output']),runtime:product.runtime?.configuration?.()??null});return;}
    if(method==='GET'&&url.pathname==='/connections'){if(!options.connections)throw new RequestError(503,'Connection setup is not enabled by this host');await options.connections.confirmActivationState();const logins=options.logins?await options.logins.list():undefined;send(200,{...options.connections.list(logins,requestOrigin()),...(logins?{logins}:{})});return;}
@@ -398,12 +397,8 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
    if(method==='POST'&&url.pathname==='/fixture-run'){
     const body=await readBody();
     if(Object.keys(body).length!==0){send(400,{error:'This route accepts only the built-in fixture command'});return;}
-    if(running||product.runtime?.activeWorkKey()===FIXTURE_RUN_KEY){send(409,{error:'A fixture is already running; observe its state before starting another'});return;}
-    const run=()=>runGrowthScenario(store,workspaceRoot);
-    running=true;let result;
-    try{result=await (product.runtime?product.runtime.runFixture(run):run());}finally{running=false;}
-    if(!result){send(409,{});return;}
-    send(201,{missionId:result.missionId,revision:result.snapshot?.revision,evidenceClass:'fixture'});return;
+    if(running){send(409,{error:'A fixture is already running; observe its state before starting another'});return;}
+    running=true;try{const result=await runGrowthScenario(store,workspaceRoot);send(201,{missionId:result.missionId,revision:result.snapshot?.revision,evidenceClass:'fixture'});}finally{running=false;}return;
    }
    send(404,{error:'Unknown route'});
    };

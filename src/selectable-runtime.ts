@@ -1,6 +1,5 @@
 /** User choices bind to host-authorized immutable profiles before any runtime effect. */
-import {ConfiguredTextRuntime,FIXTURE_RUN_KEY,currentRuntimeFence,workAdmissionPreflight,rejectedRun,hostBusyPreflight,hasUnsettledRuns} from './configured-runtime.ts';
-import {HostDrainError} from './runtime-lifetime.ts';
+import {ConfiguredTextRuntime,currentRuntimeFence,workAdmissionPreflight,rejectedRun,hostBusyPreflight,hasUnsettledRuns} from './configured-runtime.ts';
 import type {WorkRuntime,RuntimeResult,ConfiguredRuntimeOptions} from './configured-runtime.ts';
 import type {Mission} from './domain.ts';
 import type {Store,Snapshot} from './storage.ts';
@@ -18,7 +17,6 @@ export interface SelectionPreflight {missionId:string;workId:string;revision:num
 export class SelectableTextRuntime implements WorkRuntime {
  readonly #store:Store<Mission>;readonly #catalog:ConnectionCatalog;readonly #grants:readonly ExecutionAuthorization[];readonly #artifacts:TextArtifactStore;
  #draining=false;
- #runningFixture=false;
  readonly #active=new Map<string,ConfiguredTextRuntime|undefined>();
  readonly #runs=new Set<Promise<RuntimeResult>>();
  readonly #moderateRoom:ConfiguredRuntimeOptions['moderateRoom'];readonly #serializeWrite:ConfiguredRuntimeOptions['serializeWrite'];readonly #repairCredential:ConfiguredRuntimeOptions['repairCredential'];
@@ -65,16 +63,10 @@ export class SelectableTextRuntime implements WorkRuntime {
   const cap=choice&&Number.isSafeInteger(choice.outputTokenCap)&&choice.outputTokenCap>0?choice.outputTokenCap:undefined;
   const result=workAdmissionPreflight(snapshot,workId,expectedRevision,cap);
   if(!owned&&this.#active.has(`${snapshot.value.id}\0${workId}`))result.diagnostics.push({code:'work_already_started',message:'This Work already has an active dispatch.'});
-  const checked={...result,ready:result.diagnostics.length===0};return checked.ready&&(this.#runningFixture||[...this.#active.keys()].some(key=>key!==`${snapshot.value.id}\0${workId}`))?hostBusyPreflight(checked):checked;
+  const checked={...result,ready:result.diagnostics.length===0};return checked.ready&&[...this.#active.keys()].some(key=>key!==`${snapshot.value.id}\0${workId}`)?hostBusyPreflight(checked):checked;
  }
- hasActiveAdmission(){return this.#runningFixture||this.#active.size>0;}
- activeWorkKey(){return this.#runningFixture?FIXTURE_RUN_KEY:this.#active.keys().next().value;}
- async runFixture<T>(run:()=>Promise<T>){
-  if(this.#draining)throw new HostDrainError();
-  if(this.hasActiveAdmission())return;
-  this.#runningFixture=true;
-  try{return await run();}finally{this.#runningFixture=false;}
- }
+ hasActiveAdmission(){return this.#active.size>0;}
+ activeWorkKey(){return this.#active.keys().next().value;}
  beginDrain(){this.#draining=true;for(const runtime of this.#active.values())runtime?.beginDrain();}
  async drain(){this.beginDrain();const results=await Promise.allSettled([...this.#runs]);if(hasUnsettledRuns(results))throw new Error('Local Work admission did not settle during host drain');}
  run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>{const key=`${missionId}\0${workId}`,owned=!this.hasActiveAdmission(),busy=!owned&&!this.#active.has(key);if(owned){this.#active.set(key,undefined);currentRuntimeFence()?.onAdmission?.();}const task=this.runOwned(missionId,workId,runId,expectedRevision,choice,owned,busy,activationActorId);this.#runs.add(task);void task.finally(()=>{if(owned)this.#active.delete(key);this.#runs.delete(task);}).catch(()=>{});return task;}
