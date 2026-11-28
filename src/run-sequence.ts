@@ -31,7 +31,7 @@ function plannedPrerequisites(snapshot:Snapshot<Mission>,w:Work,earlier:Set<stri
  resolvedPrerequisites(snapshot.value,view);
 }
 export async function runSequence(store:Store<Mission>,runtime:WorkRuntime,missionId:string,submitted:RunSequenceInput,unresolved?:ConnectionDiagnostic[],entryBusy?:boolean,resolveChoice?:(mission:Mission,workId:string)=>Promise<DefaultResolution>,originalFence?:RuntimeFence):Promise<RunSequenceResult>{
- const input=structuredClone(submitted);bound(input);const busyAtEntry=entryBusy??runtime.hasActiveAdmission?.()??false;
+ const input=structuredClone(submitted);bound(input);const busyAtEntry=entryBusy??(runtime.activeWorkKey()!==undefined);
  const [fence,initial]=await Promise.all([originalFence??captureRuntimeFence(store,runtime),store.load(missionId)]);if(!initial)throw new DomainError('Unknown Mission');let snapshot:Snapshot<Mission>=initial;const configuration=fence.configuration;
  const results:RunSequenceResult['results']=[],completedWorkIds:string[]=[],stop=(entry:SequenceWork,index:number,result:RuntimeResult):RunSequenceResult=>({
   status:'stopped',snapshot:result.snapshot,completedWorkIds,
@@ -46,7 +46,7 @@ export async function runSequence(store:Store<Mission>,runtime:WorkRuntime,missi
   const definite=checked.diagnostics.filter(d=>d.code!=='prerequisite_unavailable');if(definite.length)return stop(entry,index,rejectedRun({...checked,ready:false,diagnostics:definite},snapshot));
   plannedPrerequisites(snapshot,w,earlier,selected);earlier.add(entry.workId);
  }
- if(busyAtEntry){await runtime.recheckAdmission?.();const first=input.works[0]!,checked=workAdmissionPreflight(snapshot,first.workId,input.expectedRevision,input.selection?.outputTokenCap);return stop(first,0,rejectedRun(hostBusyPreflight(checked),snapshot));}
+ if(busyAtEntry){const first=input.works[0]!,checked=workAdmissionPreflight(snapshot,first.workId,input.expectedRevision,input.selection?.outputTokenCap);return stop(first,0,rejectedRun(hostBusyPreflight(checked),snapshot));}
  const reviewed=new Map(input.works.map(entry=>[entry.workId,hash(original(snapshot!,entry))]));
  for(const [index,entry] of input.works.entries()){
   const expectedRevision=snapshot.revision,current=await store.load(missionId);if(!current)throw new DomainError('Unknown Mission');snapshot=current;

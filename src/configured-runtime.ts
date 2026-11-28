@@ -29,11 +29,12 @@ import {HOST_SESSION_ID,DEFAULT_RUN_TIMEOUT_MS,MAX_RUN_TIMEOUT_MS,RunDeadlineErr
 import {resolvedPrerequisites} from './work-prerequisites.ts';
 import {randomUUID,createHash} from 'node:crypto';
 import {AsyncLocalStorage} from 'node:async_hooks';
+import timers from 'node:timers/promises';
 import {Application} from './application.ts';
 import {hash,DomainError,workInputHash,pinnedOrganization,pinnedWorkSources,workProducers} from './domain.ts';
 import {familyCheck} from './model-family.ts';
 import type {Mission,Work,Command,Actor,ModelSelection,Artifact,RuntimeOwnership,RuntimeConnectionBindings,ProviderDispatchClaim} from './domain.ts';
-import {withAdmissionFeed} from './storage.ts';
+import {FeedAdmissionError,StorageQueryError,withAdmissionFeed} from './storage.ts';
 import type {Store,Snapshot,CommitResult} from './storage.ts';
 import type {ProviderAdapter,ProviderDescriptor,ProviderOutcome,ProviderRequest} from './providers.ts';
 import {TextArtifactStore} from './text-artifacts.ts';
@@ -87,14 +88,15 @@ export class RunAdmissionUnknownError extends Error {
  readonly runId:string;constructor(runId:string,cause:unknown){super('Runtime admission outcome is unknown. Inspect original durable state; no replay is inferred.',{cause});this.name='RunAdmissionUnknownError';this.runId=runId;}
 }
 export const FIXTURE_RUN_KEY='\0fixture';
+const UNSETTLED_ADMISSION_HOLD_MS=15000;
 export interface WorkRuntime {
  resume?(missionId:string,workId:string):Promise<RuntimeResult>;
  hasActiveAdmission?():boolean;
  activeWorkKey():string|undefined;
  /** Acquires the same slot as Work, or returns undefined when it is occupied. */
  runFixture<T>(run:()=>Promise<T>):Promise<T|undefined>;
- /** Clears a retained slot when readback on the original feed settles the activation. */
- recheckAdmission?():Promise<boolean>;
+ /** An activation reply was lost and the occupied slot cannot be counted reliably. */
+ hasUnsettledAdmission?():boolean;
  availability(mission:Mission):{ready:boolean;reason:string};
  /** `activationActorId` is the owner unless the assistant actor starts its own Work (`assistant-run:<turnId>`). */
  run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>;
@@ -151,7 +153,8 @@ export function workAdmissionPreflight(snapshot:Snapshot<Mission>,workId:string,
  if(outputTokenCap!==undefined&&work.budget.limit-work.budget.reserved<outputTokenCap*teamCallCount(work.team,true))add('budget_exceeded','Budget must reserve both executor and independent verifier output caps.');
  return {missionId:snapshot.value.id,workId,revision:snapshot.revision,expectedRevision,ready:diagnostics.length===0,diagnostics};
 }
-export function hasUnsettledRuns(results:PromiseSettledResult<unknown>[]):boolean {return results.some(result=>result.status==='rejected'&&!(result.reason instanceof HostDrainError)&&!(result.reason instanceof DomainError)&&!(result.reason instanceof Error&&result.reason.name==='StorageContentionError'));}
+function rejectedAdmission(error:unknown){return error instanceof HostDrainError||error instanceof DomainError||error instanceof FeedAdmissionError||error instanceof StorageQueryError;}
+export function hasUnsettledRuns(results:PromiseSettledResult<unknown>[]):boolean {return results.some(result=>result.status==='rejected'&&!rejectedAdmission(result.reason));}
 export function hostBusyPreflight(result:SelectionPreflight):SelectionPreflight {return {...result,ready:false,diagnostics:[...result.diagnostics,{code:'host_busy',message:'At request admission this local host already owned another Work. No run or effect was admitted for this request. Refresh and deliberately check again; no automatic queue, replay or remote stop is inferred.'}]};}
 export function rejectedRun(preflight:SelectionPreflight,snapshot:Snapshot<Mission>):RuntimeResult {
  // Already admitted runs retain their no-replay classification, including stale retries or quarantine.
@@ -172,7 +175,8 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  private writes:Promise<unknown>=Promise.resolve();
  private readonly shadows=new Map<string,{job:Promise<unknown>;controller:AbortController}>();
  private readonly runs=new Map<Promise<unknown>,{key:string;admitted:boolean}>();
- #unconfirmed?:{key:string;confirm:()=>Promise<boolean>};
+ #unconfirmed?:{key:string;hold?:Promise<void>};
+ #unsettledActivation=false;
  private readonly controllers=new Map<string,{runId:string;dispatchId:string;inputHash?:string;controller:AbortController;repairing?:boolean}>();
  constructor(store:Store<Mission>,options:ConfiguredRuntimeOptions){
   if(options.executor.identity===options.verifier.identity)throw new Error('Executor and verifier identities must be distinct');
@@ -188,7 +192,7 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  }
  private async artifactText(artifact:Artifact){return artifact.kind==='text'?this.options.artifacts.read(artifact):binaryArtifactText(artifact.kind,await this.binaryArtifacts.readBytes(artifact));}
  beginDrain(){this.draining=true;for(const shadow of this.shadows.values())shadow.controller.abort();for(const owned of this.controllers.values())owned.controller.abort(new HostDrainError());}
- async drain(){this.beginDrain();const results=await Promise.allSettled([...this.runs.keys()]);await Promise.allSettled([...this.shadows.values()].map(s=>s.job));if(this.#unconfirmed||hasUnsettledRuns(results))throw new Error('Owned runtime did not settle durably during local host drain');}
+ async drain(){this.beginDrain();const results=await Promise.allSettled([...this.runs.keys()]);await Promise.allSettled([...this.shadows.values()].map(s=>s.job));if(this.#unsettledActivation||hasUnsettledRuns(results))throw new Error('Owned runtime did not settle durably during local host drain');}
  availability(mission:Mission){
   if(this.draining)return {ready:false,reason:"Local host is draining; no new run is admitted."};
   const {authorization:g,executor,verifier,outputTokenCap,enabled}=this.options;
@@ -219,11 +223,8 @@ export class ConfiguredTextRuntime implements WorkRuntime {
   const task=Promise.resolve().then(run);this.runs.set(task,{key:FIXTURE_RUN_KEY,admitted:true});
   try{return await task;}finally{this.runs.delete(task);}
  }
- async recheckAdmission(){
-  const pending=this.#unconfirmed;
-  if(!pending||this.runs.size||!await pending.confirm().catch(()=>false)||this.#unconfirmed!==pending)return false;
-  this.#unconfirmed=undefined;return true;
- }
+ hasUnsettledAdmission(){return this.#unconfirmed!==undefined;}
+ admissionHold(){return this.#unconfirmed?.hold;}
  private busy(key:string){return !!this.#unconfirmed||[...this.runs.values()].some(run=>run.admitted&&run.key!==key);}
  owns(missionId:string,workId:string,runId:string){return this.controllers.get(`${missionId}\0${workId}`)?.runId===runId;}
  interrupt(missionId:string,workId:string){this.controllers.get(`${missionId}\0${workId}`)?.controller.abort();}
@@ -382,6 +383,8 @@ export class ConfiguredTextRuntime implements WorkRuntime {
   let monthly;try{monthly=await new MonthlyBudgetService(monthlyStore).admit({missionId,workId,runId,amount:initial.work.team?initial.work.budget.limit:this.options.outputTokenCap*teamCallCount(initial.work.team,true),expectedRevision,selection:executionSelection(this.options)});}catch(error){await new MonthlyBudgetService(monthlyStore).reconcile(undefined,undefined,undefined,undefined,{missionId,workId,runId,revision:expectedRevision}).catch(()=>{});throw error;}
   if(monthly.status!=='reserved'){const snapshot=await this.snapshot(missionId);return {status:monthly.status==='waiting'?'blocked':snapshot.value.works.find(w=>w.id===workId)?.runtimeRun?'already-started':'conflict',snapshot,reason:'Monthly admission is not a fresh reservation; no provider call was sent.'};}
   const reservation=monthly.reservation!;expectedRevision=reservation.revision;
+  const onOriginalFeed=<T>(action:()=>T)=>reservation.feedId===undefined?action():withAdmissionFeed(reservation.feedId,action);
+  let retainAdmission=false;
   try{
   const memories=pinnedMemoryInput(initial.snapshot.value,initial.work),prerequisiteRecords=resolvedPrerequisites(initial.snapshot.value,initial.work);
   const startedAt=Date.now(),ownership={hostSessionId:HOST_SESSION_ID,dispatchId:randomUUID(),startedAt,deadlineAt:startedAt+(this.options.runTimeoutMs??DEFAULT_RUN_TIMEOUT_MS)};
@@ -392,42 +395,37 @@ export class ConfiguredTextRuntime implements WorkRuntime {
     if(fence?.beforeActivation)await fence.beforeActivation();
     else if(fence&&((await target.load(MEMBERS_ID))?.revision??0)!==fence.membersRevision)throw new RuntimeConfigurationChangedError(ROUTING_CHANGED);
     if(runtime.draining)throw new HostDrainError();
-    const submit=()=>{activationSubmitted=true;return target.commit(input);};
-    return reservation.feedId===undefined?submit():withAdmissionFeed(reservation.feedId,submit);
+    return onOriginalFeed(()=>{activationSubmitted=true;return target.commit({...input,reconcileOnUnknown:false});});
    };
    const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
   }});
   const g=this.options.authorization!;let activation:CommitResult<Mission>;try{activation=await new Application(activationStore,[this.app.actor(activationActorId)]).dispatch({missionId,commandId:runId,expectedRevision,actorId:activationActorId,command:{type:'activate-runtime',workId,run:{...(environment?{environment}:{}),...(initial.work.team?{steeringVersion:1 as const,continuationVersion:1 as const,continuationConfig:this.continuationConfig()}:{}),toolTimeoutVersion:TOOL_TIMEOUT_VERSION,...(initial.work.team&&procedureSteps(initial.work.team).length>1?{roomVersion:1 as const}:{}),ownership,id:runId,authorizationId:g.id,criteriaHash:hash(initial.work.criteria),inputHash:workInputHash(initial.work),mode:g.mode,outputTokenCap:this.options.outputTokenCap,...(this.options.connectionBindings?{connectionBindings:this.options.connectionBindings}:{})}}});}catch(error){
    if(error instanceof RuntimeConfigurationChangedError){return rejectedRun({...preflight,ready:false,diagnostics:[error.diagnostic]},await this.snapshot(missionId));}
-   if(!activationSubmitted||error instanceof HostDrainError||error instanceof Error&&error.name==='StorageContentionError'){throw error;}
-   const readActivation=async()=>{
-    const {feedId,snapshot}=await this.app.store.readState(missionId);
-    if(feedId===reservation.feedId)return snapshot;
-   };
-   const runIn=(snapshot:Snapshot<Mission>|null|undefined)=>snapshot?.value.works.find(work=>work.id===workId)?.runtimeRun;
-   const matches=(snapshot:Snapshot<Mission>|null|undefined)=>{
-    const retained=runIn(snapshot);
-    return retained?.id===runId&&retained.ownership?.dispatchId===ownership.dispatchId&&retained.ownership.hostSessionId===HOST_SESSION_ID;
-   };
-   const advanced=(snapshot:Snapshot<Mission>|null|undefined)=>!!snapshot&&snapshot.revision>expectedRevision&&runIn(snapshot)?.id!==runId;
-   const snapshot=await readActivation().catch(()=>undefined);
-   if(snapshot&&matches(snapshot)){
-    if(this.draining)try{return await this.expire(missionId,workId,runId,ownership.dispatchId,Math.max(Date.now(),ownership.startedAt),'host-shutdown');}
+   if(!activationSubmitted||rejectedAdmission(error))throw error;
+   this.#unconfirmed={key:missionId+'\0'+workId};
+   const state=await this.app.store.readState(missionId).catch(()=>undefined);
+   const snapshot=state&&state.feedId===reservation.feedId?state.snapshot:undefined;
+   const retained=snapshot?.value.works.find(work=>work.id===workId)?.runtimeRun;
+   if(snapshot&&retained?.id===runId&&retained.ownership?.dispatchId===ownership.dispatchId&&retained.ownership.hostSessionId===HOST_SESSION_ID){
+    this.#unconfirmed=undefined;
+    if(this.draining)try{return await onOriginalFeed(()=>this.expire(missionId,workId,runId,ownership.dispatchId,Math.max(Date.now(),ownership.startedAt),'host-shutdown'));}
     catch(cause){if(cause instanceof RunUnsettledError)throw cause;throw new RunUnsettledError(missionId,workId,runId,snapshot,cause);}
     throw new RunUnsettledError(missionId,workId,runId,snapshot,error);
    }
-   if(snapshot&&error instanceof DomainError){throw error;}
-   if(snapshot&&advanced(snapshot))return {status:'conflict',snapshot};
-   this.#unconfirmed={key:missionId+'\0'+workId,confirm:async()=>{
-    const snapshot=await readActivation();
-    return matches(snapshot)||advanced(snapshot);
-   }};
+   if(snapshot&&snapshot.revision>expectedRevision&&retained?.id!==runId){this.#unconfirmed=undefined;return {status:'conflict',snapshot};}
+   retainAdmission=true;
+   this.#unsettledActivation=true;
    throw new RunAdmissionUnknownError(runId,error);
   }
   if(activation.status==='conflict'){return {status:'conflict',snapshot:await this.snapshot(missionId)};}
   if(activation.status==='replayed')return {status:'already-started',snapshot:await this.snapshot(missionId)};
   return await this.continueOwned(missionId,workId,runId,ownership);
-  }finally{try{await this.options.environment?.close(missionId,workId);}finally{await new MonthlyBudgetService(monthlyStore).reconcile(undefined,undefined,undefined,undefined,{missionId,workId,runId,revision:expectedRevision}).catch(()=>{});}}
+  }finally{
+   try{await this.options.environment?.close(missionId,workId);}finally{
+    await new MonthlyBudgetService(monthlyStore).reconcile(undefined,undefined,undefined,undefined,{missionId,workId,runId,revision:expectedRevision}).catch(()=>{});
+    if(retainAdmission)this.#unconfirmed!.hold=timers.setTimeout(UNSETTLED_ADMISSION_HOLD_MS,undefined,{ref:false}).then(()=>{this.#unconfirmed=undefined;});
+   }
+  }
  }
  resume(missionId:string,workId:string):Promise<RuntimeResult>{
   const key=`${missionId}\0${workId}`,admitted=!this.hasActiveAdmission(),task=this.resumeOwned(missionId,workId,admitted);this.runs.set(task,{key,admitted});void task.finally(()=>this.runs.delete(task)).catch(()=>{});return task;

@@ -151,6 +151,7 @@ export class ConnectionWorkbench implements WorkRuntime {
  readonly #shadowStop=new AbortController();readonly #shadowJobs=new Set<Promise<unknown>>();readonly #discoveryWrites=new Set<{connectionId:string;promise:Promise<void>}>();
  readonly #store:Store<Mission>;readonly #artifacts:TextArtifactStore;readonly #options:ConnectionOptions;#enrolling=false;
  readonly #connections=new Map<string,ConnectionState>();readonly #profiles=new Map<string,{connectionId:string;profile:ModelConnectionProfile}>();#grants:ExecutionAuthorization[]=[];#generation=0;#draining=false;readonly #active=new Map<string,SelectableTextRuntime|Promise<unknown>>();
+ #unsettledActivation=false;
  #routes:DefaultRoute[]=[];#groups:ModelGroup[]=[];#revoked:string[]=[];readonly #turns=new Set<symbol>();readonly #scope?:string;#revision=0;#updatedAt:string|null=null;#saving=false;#pending=false;#unknown=false;readonly #activationOn=new Set<string>();#routeChoice:RouteChoice|null=null;#routeClosedAt:number|null=null;#activationRevision=0;
  #selectionCommits=0;
  #activationUnknown=false;
@@ -193,19 +194,14 @@ export class ConnectionWorkbench implements WorkRuntime {
  preflight(snapshot:Snapshot<Mission>,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.#pending||this.#unknown){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return {...result,ready:false,diagnostics:[...result.diagnostics,SETTINGS_BLOCKED]};}if(this.#active.size&& !this.#active.has(`${snapshot.value.id}\0${workId}`)){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return result.ready?hostBusyPreflight(result):result;}return this.router().preflight(snapshot,workId,expectedRevision,choice);}
  hasActiveAdmission(){return this.#active.size>0;}
  activeWorkKey(){return this.#active.keys().next().value;}
- async recheckAdmission(){
-  const key=this.activeWorkKey(),runtime=key===undefined?undefined:this.#runtimeFor(key);
-  if(key===undefined||!runtime||!await runtime.recheckAdmission())return false;
-  if(this.#active.get(key)===runtime)this.#active.delete(key);
-  return true;
- }
+ hasUnsettledAdmission(){const key=this.activeWorkKey();return key!==undefined&&this.#runtimeFor(key)?.hasUnsettledAdmission()===true;}
  beginDrain(){this.#draining=true;this.#options.stopSecretSources?.();this.#shadowStop.abort();for(const slot of this.#active.values())if(slot instanceof SelectableTextRuntime)slot.beginDrain();}
  async drain(){
   this.beginDrain();
   const results=await Promise.allSettled(Array.from(this.#active.values(),slot=>slot instanceof SelectableTextRuntime?slot.drain():slot));
   const failure=results.find(result=>result.status==='rejected');
   try{await Promise.allSettled([...this.#shadowJobs]);await this.#options.drainSecretSources?.();}
-  finally{if(failure)throw failure.reason;}
+  finally{if(failure)throw failure.reason;if(this.#unsettledActivation)throw new Error('Local Work admission did not settle during host drain');}
  }
  /** Another host on the same database may have narrowed settings or changed the activation aggregate; stored revisions are checked before admission. */
  async #storedSettingsCheck(forRepresentative=false):Promise<ConnectionDiagnostic|undefined>{
@@ -262,7 +258,13 @@ export class ConnectionWorkbench implements WorkRuntime {
    if(changed)throw new RuntimeConfigurationChangedError(changed);
    if(this.#draining)throw new HostDrainError();
   };
-  const router=this.router();this.#active.set(key,router);try{return await withRuntimeFence({...fence,beforeActivation},()=>router.run(missionId,workId,runId,expectedRevision,choice,activationActorId));}finally{if(router.activeWorkKey()===undefined&&this.#active.get(key)===router)this.#active.delete(key);}
+  const router=this.router();this.#active.set(key,router);
+  try{return await withRuntimeFence({...fence,beforeActivation},()=>router.run(missionId,workId,runId,expectedRevision,choice,activationActorId));}
+  finally{
+   const hold=router.admissionHold();
+   if(hold){this.#unsettledActivation=true;void hold.then(()=>this.#active.delete(key));}
+   else this.#active.delete(key);
+  }
  }
  async resume(missionId:string,workId:string){
   if(this.#draining)throw new HostDrainError();const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');

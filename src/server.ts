@@ -190,7 +190,7 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
    if(method==='GET'&&url.pathname==='/health'){send(200,{status:'ready',mode:'local-development',provider:'unavailable',fixture:'explicit-development-route-only',osSandbox:confinementStatus()});return;}
    if(method==='GET'&&url.pathname==='/host/work-count'){
     if(!authenticate||envelope||req.headers['x-massion-request-origin']!=='host'||req.url!=='/host/work-count'){send(403,{});return;}
-    await product.runtime?.recheckAdmission?.();
+    if(product.runtime?.hasUnsettledAdmission?.()){send(200,{count:'unknown'});return;}
     const active=new Set<string>();
     const slot=product.runtime?product.runtime.activeWorkKey():fixtureTask?FIXTURE_RUN_KEY:undefined;
     if(slot!==undefined)active.add(slot);
@@ -404,7 +404,7 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
     fixtureTask=product.runtime?product.runtime.runFixture(run):Promise.resolve().then(run);
     let result;
     try{result=await fixtureTask;}finally{fixtureTask=undefined;}
-    if(!result){await product.runtime?.recheckAdmission?.();send(409,{});return;}
+    if(!result){send(409,{});return;}
     send(201,{missionId:result.missionId,revision:result.snapshot?.revision,evidenceClass:'fixture'});return;
    }
    send(404,{error:'Unknown route'});

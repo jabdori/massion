@@ -28,6 +28,8 @@ export interface CommitInput<T> {
   events: readonly unknown[];
   outbox: readonly unknown[];
   notAfter?: number;
+  /** The caller resolves an ambiguous write using its feed and ownership. Not part of the content digest. */
+  reconcileOnUnknown?: false;
   /** Refuses the write unless one other aggregate is at this revision; an absent aggregate counts as revision 0. Not part of the content digest. */
   requires?: { id: string; revision: number };
 }
@@ -212,7 +214,7 @@ function prepare<T>(input: CommitInput<T>): { input: CommitInput<T>; digest: str
     throw new TypeError('requires must name one aggregate id and a nonnegative revision');
   }
   const encoded = canonical(input);
-  const {notAfter:_,requires:__,...content}=input;
+  const {notAfter:_,requires:__,reconcileOnUnknown:___,...content}=input;
   return { input: JSON.parse(encoded), digest: hash(canonical(content)), operationKey: hash(input.commandId), aggregateKey: hash(input.id) };
 }
 /** Validate the entire history without mutating storage or invoking domain commands. */
@@ -895,6 +897,7 @@ export class SurrealStore<T> implements Store<T> {
       return commitResult<T>(result);
     } catch (cause) {
       if(cause instanceof FeedAdmissionError)throw cause;
+      if(input.reconcileOnUnknown===false&&!(cause instanceof StorageQueryError))throw new CommitOutcomeUnknownError(input,cause);
       // A timeout, disconnect, malformed response, or proxy error may follow a commit.
       // Read operation identity once; never retransmit COMMIT_QUERY automatically.
       try {
