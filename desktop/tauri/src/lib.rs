@@ -186,6 +186,7 @@ fn guarded_invoke(invoke: tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let commands = {
         let commands: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool> = Box::new(tauri::generate_handler![
         desktop_settings,
+        desktop_menu_bar_item,
         desktop_save_notifications,
         desktop_save_menu_bar_item,
         desktop_restart,
@@ -1133,24 +1134,38 @@ fn events_close(state: &HostState, subscription: &str, wait: impl FnOnce() -> Op
 
 #[tauri::command]
 async fn desktop_settings(app: AppHandle) -> Result<String, String> {
-    let body = relay_request(&app, "GET", "/desktop/settings", None).await?;
-    #[cfg(target_os = "macos")]
-    return settings_with_menu_bar(&app, &body).await;
-    #[cfg(not(target_os = "macos"))]
-    Ok(body)
+    relay_settings(&app, "GET", "/desktop/settings", None).await
 }
 
-#[cfg(target_os = "macos")]
-async fn settings_with_menu_bar(app: &AppHandle, body: &str) -> Result<String, String> {
-    let mut settings: serde_json::Map<String, Value> =
-        serde_json::from_str(body).map_err(|_| "The desktop relay returned invalid settings")?;
-    settings.insert("showMenuBarItem".into(), menu_bar::state(app, None).await?.into());
-    Ok(Value::Object(settings).to_string())
+async fn relay_settings(app: &AppHandle, method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    Ok(without_legacy_menu_bar(relay_request(app, method, path, body).await?))
+}
+
+fn without_legacy_menu_bar(body: String) -> String {
+    // Previously cached screens only render the switch when their settings reply
+    // contains this field. The current screen loads it through its own command.
+    if let Ok(Value::Object(mut settings)) = serde_json::from_str(&body) {
+        if settings.remove("showMenuBarItem").is_some() {
+            return Value::Object(settings).to_string();
+        }
+    }
+    body
 }
 
 #[tauri::command]
 async fn desktop_save_notifications(app: AppHandle, value: bool) -> Result<String, String> {
-    relay_request(&app, "POST", "/desktop/notifications", Some(if value { "true" } else { "false" })).await
+    relay_settings(&app, "POST", "/desktop/notifications", Some(if value { "true" } else { "false" })).await
+}
+
+#[tauri::command]
+async fn desktop_menu_bar_item(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    return menu_bar::state(&app, None).await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("The menu bar item is unavailable on this platform".to_string())
+    }
 }
 
 #[tauri::command]
@@ -1166,7 +1181,7 @@ async fn desktop_save_menu_bar_item(app: AppHandle, value: bool) -> Result<bool,
 
 #[tauri::command]
 async fn desktop_restart(app: AppHandle) -> Result<String, String> {
-    relay_request(&app, "POST", "/desktop/restart", None).await
+    relay_settings(&app, "POST", "/desktop/restart", None).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1754,15 +1769,12 @@ fn reveal_window(
 }
 
 fn show_main_window(app: &AppHandle) {
-    #[cfg(all(test, target_os = "macos"))]
-    if let Some(state) = app.try_state::<HostState>() {
-        if let Some(test) = &state.menu_test {
-            test.revealed.send(()).unwrap();
-            return;
-        }
-    }
     window_effect("show window", || {
-        if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        #[cfg(target_os = "macos")]
+        let window = app.get_window(WINDOW_LABEL);
+        #[cfg(not(target_os = "macos"))]
+        let window = app.get_webview_window(WINDOW_LABEL);
+        if let Some(window) = window {
             reveal_window(
                 || window.show(),
                 || window.unminimize(),
@@ -1787,22 +1799,16 @@ fn window_effect(action: &str, effect: impl FnOnce() -> tauri::Result<()>) {
     }
 }
 
-fn desktop_setup(
-    builder: tauri::Builder<tauri::Wry>,
+fn build_desktop(
+    context: tauri::Context<tauri::Wry>,
+    state: HostState,
     setup: impl FnOnce(&mut tauri::App) -> Result<(), Box<dyn std::error::Error>> + Send + 'static,
     #[cfg(target_os = "macos")] data_dir: impl FnOnce(&AppHandle) -> tauri::Result<PathBuf> + Send + 'static,
-) -> tauri::Builder<tauri::Wry> {
+) -> tauri::Result<tauri::App> {
+    let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder.menu(quit_menu::application_menu).on_menu_event(desktop_menu_event);
-    builder.setup(move |app| {
-        #[cfg(target_os = "macos")]
-        menu_bar::start(app.handle(), data_dir(app.handle()));
-        setup(app)
-    })
-}
-
-pub fn run() {
-    let builder = tauri::Builder::default()
+    builder
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
         }))
@@ -1822,7 +1828,7 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_notification::init())
-        .manage(HostState::default())
+        .manage(state)
         .invoke_handler(guarded_invoke)
         .register_asynchronous_uri_scheme_protocol(SCHEMES[0], |ctx, mut request, responder| {
             let app = ctx.app_handle().clone();
@@ -1848,9 +1854,19 @@ pub fn run() {
                     let _ = responder.respond(response);
                 });
             });
-        });
-    let app = desktop_setup(
-        builder,
+        })
+        .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            menu_bar::start(app.handle(), data_dir);
+            setup(app)
+        })
+        .build(context)
+}
+
+pub fn run() {
+    let app = build_desktop(
+        tauri::generate_context!(),
+        HostState::default(),
         |app| {
             let handle = app.handle().clone();
             register_notification_clicks(&handle);
@@ -1886,7 +1902,6 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         |app| app.path().app_data_dir(),
     )
-        .build(tauri::generate_context!())
         .expect("error while building the Tauri application");
     app.run(|_app, _event| {
         #[cfg(target_os = "macos")]
@@ -1940,6 +1955,7 @@ mod tests {
             vec![
                 "allow-desktop-events-close",
                 "allow-desktop-events-subscribe",
+                "allow-desktop-menu-bar-item",
                 "allow-desktop-ready",
                 "allow-desktop-relaunch",
                 "allow-desktop-restart",

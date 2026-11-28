@@ -63,6 +63,12 @@ test('the Tauri bridge sends the menu bar preference to the guarded native comma
  assert.deepEqual(calls.map(call=>[call.command,call.args.value]),[['desktop_save_menu_bar_item',false]]);
 });
 
+test('the Tauri bridge can read the native tray independently of relay settings',async()=>{
+ const {calls,context}=await boot({desktop_menu_bar_item:()=>false});
+ assert.equal(await context.window.massionDesktop.getMenuBarItem(),false);
+ assert.deepEqual(calls.map(call=>call.command),['desktop_menu_bar_item']);
+});
+
 test('the first screen synchronously reports its own round even in a hidden document',async()=>{
  const rust=await readFile(new URL('../tauri/src/first_paint.rs',import.meta.url),'utf8');
  const script=rust.match(/const PAINT_SCRIPT: &str = r#"([\s\S]*?)"#;/)?.[1];

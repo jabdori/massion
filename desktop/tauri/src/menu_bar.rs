@@ -43,14 +43,14 @@ fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     Menu::with_items(app, &[&open, &separator, &quit])
 }
 
-fn read_preference(path: &Path) -> io::Result<bool> {
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     const MAX_BYTES: u64 = 4096;
@@ -63,7 +63,50 @@ fn read_preference(path: &Path) -> io::Result<bool> {
     if contents.len() as u64 > MAX_BYTES {
         return Err(io::Error::other("Invalid desktop settings file"));
     }
-    serde_json::from_slice(&contents).map_err(io::Error::other)
+    serde_json::from_slice(&contents)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+fn initial_preference(path: &Path) -> io::Result<bool> {
+    if let Some(value) = read_settings(path)? {
+        return Ok(value);
+    }
+    let Some(legacy) = read_settings::<serde_json::Map<String, serde_json::Value>>(
+        &path.with_file_name("notifications.json"),
+    )?
+    else {
+        return Ok(true);
+    };
+    if !legacy
+        .get("notifications")
+        .is_some_and(serde_json::Value::is_boolean)
+        || legacy
+            .keys()
+            .any(|key| key != "notifications" && key != "showMenuBarItem")
+    {
+        return Err(io::Error::other("Invalid legacy notification settings"));
+    }
+    let Some(value) = legacy.get("showMenuBarItem") else {
+        return Ok(true);
+    };
+    let value = value
+        .as_bool()
+        .ok_or_else(|| io::Error::other("Invalid legacy menu bar setting"))?;
+    match stage(path, value).and_then(|file| {
+        file.persist_noclobber(path)
+            .map(drop)
+            .map_err(|error| error.error)
+    }) {
+        Ok(()) => Ok(value),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            read_settings(path)?.ok_or_else(|| io::Error::other("The menu bar setting disappeared"))
+        }
+        Err(error) => {
+            eprintln!("Could not migrate the menu bar setting: {error}");
+            Ok(value)
+        }
+    }
 }
 
 type Reply = Result<bool, String>;
@@ -75,34 +118,39 @@ struct Request {
     reply: Sender<Reply>,
 }
 
-pub(super) fn start(app: &AppHandle, directory: tauri::Result<PathBuf>) {
+pub(super) fn start(
+    app: &AppHandle,
+    data_dir: impl FnOnce(&AppHandle) -> tauri::Result<PathBuf> + Send + 'static,
+) {
     let (sender, mut requests) = channel::<Request>(8);
     app.manage(Settings(sender));
     let app = app.clone();
     spawn(async move {
-        let path = directory
-            .map(|dir| dir.join(FILE_NAME))
-            .map_err(|error| error.to_string());
+        let handle = app.clone();
+        let state = disk(move || {
+            let path = data_dir(&handle).map_err(io::Error::other)?.join(FILE_NAME);
+            let preference = initial_preference(&path).map_err(|error| error.to_string());
+            Ok((path, preference))
+        })
+        .await;
         let mut visible = false;
-        if let Ok(path) = &path {
-            let path = path.clone();
-            let result = match disk(move || read_preference(&path)).await {
-                Ok(true) => apply(&app, true).await.map(|()| true),
-                Ok(false) => Ok(false),
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(initial) => visible = initial,
-                Err(error) => eprintln!("Could not initialize the menu bar item: {error}"),
+        match &state {
+            Ok((_, Ok(true))) => match apply(&app, true).await {
+                Ok(()) => visible = true,
+                Err(error) => eprintln!("Could not install the menu bar item: {error}"),
+            },
+            Ok((_, Ok(false))) => (),
+            Ok((_, Err(error))) | Err(error) => {
+                eprintln!("Could not read the menu bar setting: {error}")
             }
         }
         drop(app);
 
         // Only this task orders disk commits and tray effects. No lock spans an AppKit call.
         while let Some(Request { change, reply }) = requests.recv().await {
-            let result = match (change, &path) {
+            let result = match (change, &state) {
                 (None, _) => Ok(visible),
-                (Some((app, value)), Ok(path)) => {
+                (Some((app, value)), Ok((path, _))) => {
                     save(&app, path.clone(), &mut visible, value).await
                 }
                 (Some(_), Err(error)) => Err(error.clone()),
@@ -139,23 +187,36 @@ async fn disk<T: Send + 'static>(
         .map_err(|error| error.to_string())
 }
 
-async fn save(app: &AppHandle, path: PathBuf, visible: &mut bool, value: bool) -> Reply {
+fn stage(path: &Path, value: bool) -> io::Result<tempfile::NamedTempFile> {
     let directory = path
         .parent()
-        .expect("menu bar preference has a parent directory")
-        .to_path_buf();
-    let staged = disk(move || {
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(if value { b"true\n" } else { b"false\n" })?;
-        Ok(file)
-    })
-    .await?;
+        .expect("menu bar preference has a parent directory");
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(if value { b"true\n" } else { b"false\n" })?;
+    Ok(file)
+}
+
+async fn save(app: &AppHandle, path: PathBuf, visible: &mut bool, value: bool) -> Reply {
+    let destination = path.clone();
+    let staged = disk(move || stage(&destination, value)).await?;
     let installing = value && !*visible;
     if installing {
         apply(app, true).await?;
     }
-    if let Err(error) =
-        disk(move || staged.persist(path).map(drop).map_err(|error| error.error)).await
+    #[cfg(test)]
+    let reject_commit = app
+        .state::<super::HostState>()
+        .menu_test
+        .as_ref()
+        .is_some_and(|test| test.fail_commit.load(std::sync::atomic::Ordering::SeqCst));
+    if let Err(error) = disk(move || {
+        #[cfg(test)]
+        if reject_commit {
+            return Err(io::Error::other("Injected preference commit failure"));
+        }
+        staged.persist(path).map(drop).map_err(|error| error.error)
+    })
+    .await
     {
         if installing {
             apply(app, false).await?;
@@ -172,16 +233,20 @@ async fn save(app: &AppHandle, path: PathBuf, visible: &mut bool, value: bool) -
 async fn apply(app: &AppHandle, visible: bool) -> Result<(), String> {
     let handle = app.clone();
     let (reply, mut result) = channel(1);
-    app.run_on_main_thread(move || {
-        let outcome = if visible {
-            install(&handle)
-        } else {
-            drop(handle.remove_tray_by_id(TRAY_ID));
-            Ok(())
-        };
-        let _ = reply.try_send(outcome.map_err(|error| error.to_string()));
-    })
-    .map_err(|error| error.to_string())?;
+    {
+        let effect = block2::RcBlock::new(move || {
+            let outcome = if visible {
+                install(&handle)
+            } else {
+                drop(handle.remove_tray_by_id(TRAY_ID));
+                Ok(())
+            };
+            let _ = reply.try_send(outcome.map_err(|error| error.to_string()));
+        });
+        // The main queue accepts work independently of Tauri's event proxy.
+        // Removal after commit or during rollback has no fallible scheduling step.
+        unsafe { objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&effect) };
+    }
     result
         .recv()
         .await
@@ -236,17 +301,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(FILE_NAME);
         assert!(
-            read_preference(&path).unwrap(),
+            initial_preference(&path).unwrap(),
             "missing preference defaults to on"
         );
         for (bytes, expected) in [(b"true\n".as_slice(), true), (b"false\n".as_slice(), false)] {
             std::fs::write(&path, bytes).unwrap();
-            assert_eq!(read_preference(&path).unwrap(), expected);
+            assert_eq!(initial_preference(&path).unwrap(), expected);
         }
         for bytes in [b"null".as_slice(), b"{}", b"\"false\"", b"true false"] {
             std::fs::write(&path, bytes).unwrap();
             assert!(
-                read_preference(&path).is_err(),
+                initial_preference(&path).is_err(),
                 "non-Boolean file was accepted"
             );
         }
@@ -254,15 +319,18 @@ mod tests {
         oversized.resize(4097, b' ');
         std::fs::write(&path, oversized).unwrap();
         assert!(
-            read_preference(&path).is_err(),
+            initial_preference(&path).is_err(),
             "oversized preference was accepted"
         );
         let symlink = directory.path().join("link");
         std::fs::write(&path, b"true").unwrap();
         std::os::unix::fs::symlink(&path, &symlink).unwrap();
-        assert!(read_preference(&symlink).is_err(), "a symlink was followed");
         assert!(
-            read_preference(directory.path()).is_err(),
+            initial_preference(&symlink).is_err(),
+            "a symlink was followed"
+        );
+        assert!(
+            initial_preference(directory.path()).is_err(),
             "a directory was accepted"
         );
     }

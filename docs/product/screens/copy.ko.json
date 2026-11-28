@@ -18345,6 +18345,12 @@
   "used_in": ["B13-general:settings", "B13-general-restart:settings"],
   "provenance": "Issue #248 M1 owner approval"
  },
+ "ui.settings.menu-bar-save-failed": {
+  "ko": "설정 저장 결과를 확인하지 못했습니다.",
+  "roles": ["status"],
+  "used_in": ["B13-general:settings", "B13-general-restart:settings"],
+  "provenance": "Issue #248 native setting save failure"
+ },
  "ui.desktop.menu-bar.open": {
   "ko": "Massion 열기",
   "roles": ["menuitem"],

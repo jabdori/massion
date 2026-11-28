@@ -78,10 +78,10 @@ test('both General fixtures supply the menu bar switch with a working native sav
   const bootstrap=script!.slice(0,-product.length);
   const window=runInNewContext(bootstrap+';window',{window:{}},{timeout:1000});
   const initial=await window.massionDesktop.getSettings();
-  assert.equal(initial.showMenuBarItem,true,screen);
+  assert.equal(await window.massionDesktop.getMenuBarItem(),true,screen);
   assert.equal(initial.restartRequired,screen==='B13-general-restart');
   assert.equal(await window.massionDesktop.saveMenuBarItem(false),false);
-  assert.equal((await window.massionDesktop.getSettings()).showMenuBarItem,false);
+  assert.equal(await window.massionDesktop.getMenuBarItem(),false);
  }
 });
 

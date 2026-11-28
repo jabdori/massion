@@ -7,6 +7,7 @@
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-desktop-settings",
+    "allow-desktop-menu-bar-item",
     "allow-desktop-save-notifications",
     "allow-desktop-save-menu-bar-item",
     "allow-desktop-restart",

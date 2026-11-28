@@ -23,7 +23,7 @@ massion-carrier = { path = "carrier" }
 name = "massion_tauri"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tauri = { version = "2", features = ["image-png", "tray-icon"] }
+tauri = { version = "2", features = ["image-png", "tray-icon", "unstable"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSButton", "NSImage", "NSImageRep", "NSStatusBarButton", "NSStatusItem", "NSWindow"] }

@@ -238,7 +238,8 @@ test('the General screen renders the menu bar contract and restores the saved sw
  const enter=async()=>{
   const {app}=fixture();
   Object.assign(runInContext('window',app.context),{massionDesktop:{
-   getSettings:async()=>({...supervisor,showMenuBarItem:stored}),
+   getSettings:async()=>supervisor,
+   getMenuBarItem:async()=>stored,
    saveNotifications:async(value:boolean)=>({...supervisor,notifications:value,restartRequired:true}),
    saveMenuBarItem:async(value:boolean)=>{stored=value;return stored;},
   }});
@@ -268,7 +269,8 @@ test('a rejected native menu bar save preserves the value and lets the focused s
  const {app}=fixture();
  let attempts=0;
  Object.assign(runInContext('window',app.context),{massionDesktop:{
-  getSettings:async()=>({installedVersion:'0.9.0',notifications:true,showMenuBarItem:true,restartRequired:false,restartStatus:'idle',update:'unknown'}),
+  getSettings:async()=>({installedVersion:'0.9.0',notifications:true,restartRequired:false,restartStatus:'idle',update:'unknown'}),
+  getMenuBarItem:async()=>true,
   saveMenuBarItem:async(value:boolean)=>{assert.equal(value,false);if(++attempts===1)throw Error('Tray unavailable');return value;},
  }});
  await settle();await open(app,'general');
@@ -278,9 +280,58 @@ test('a rejected native menu bar save preserves the value and lets the focused s
  assert.equal(retry.attributes.get('aria-checked'),'true');
  assert.equal(retry.disabled,false);
  assert.equal(runInContext('document.activeElement',app.context),retry);
+ const error=byId(app,'settings-menu-bar-error');
+ assert.ok(error,'the native save failure is announced');
+ assert.equal(error.attributes.get('role'),'status');
+ assert.equal(error.textContent,copy('ui.settings.menu-bar-save-failed'));
+ assert.equal(retry.attributes.get('aria-describedby'),error.id);
  await retry.fire('click');await settle();
  assert.equal(attempts,2);
  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false');
+ assert.equal(byId(app,'settings-menu-bar-error'),undefined);
+});
+
+test('General keeps notifications usable while menu bar reading or saving is pending',async()=>{
+ const {app}=fixture();
+ const initial=Promise.withResolvers<boolean>(),save=Promise.withResolvers<boolean>();
+ const settings={installedVersion:'0.9.0',notifications:true,restartRequired:false,restartStatus:'idle',update:'unknown'};
+ Object.assign(runInContext('window',app.context),{massionDesktop:{
+  getSettings:async()=>settings,
+  getMenuBarItem:()=>initial.promise,
+  saveMenuBarItem:()=>save.promise,
+  saveNotifications:async(value:boolean)=>({...settings,notifications:value,restartRequired:true}),
+ }});
+ await settle();await app.node('me-settings').fire('click');await settle();
+ assert.equal(byId(app,'settings-menu-bar-item'),undefined);
+ assert.equal(byId(app,'settings-notifications')?.disabled,false,'notifications are usable before the menu read resolves');
+ initial.resolve(true);await settle();
+ const pending=byId(app,'settings-menu-bar-item')!.fire('click');
+ await settle();
+ assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-disabled'),'true');
+ const notifications=byId(app,'settings-notifications')!;
+ assert.equal(notifications.disabled,false);
+ notifications.value='off';await notifications.fire('change');
+ assert.equal(byId(app,'settings-notifications')!.value,'off');
+ save.resolve(false);await pending;
+ assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false');
+ assert.equal(byId(app,'settings-notifications')!.value,'off');
+});
+
+test('a lost native save reply reconciles to the later tray value',async()=>{
+ const {app}=fixture();
+ const late=Promise.withResolvers<boolean>();
+ let reads=0;
+ Object.assign(runInContext('window',app.context),{massionDesktop:{
+  getSettings:async()=>({installedVersion:'0.9.0',notifications:true,restartRequired:false,restartStatus:'idle',update:'unknown'}),
+  getMenuBarItem:()=>++reads===1?Promise.resolve(true):late.promise,
+  saveMenuBarItem:async()=>{throw Error('IPC interrupted');},
+ }});
+ await settle();await open(app,'general');
+ await byId(app,'settings-menu-bar-item')!.fire('click');
+ assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'true');
+ assert.equal(byId(app,'settings-notifications')!.disabled,false);
+ late.resolve(false);await settle();
+ assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false','an authoritative reread synchronizes a lost reply');
 });
 
 test('Group detail keeps numbered models and avatar-name-chevron member order with truthful running status',async()=>{

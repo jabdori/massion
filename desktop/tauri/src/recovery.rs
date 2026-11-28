@@ -60,10 +60,10 @@ pub(super) fn terminate_child(child: &mut Child, deadline: Instant) -> std::io::
             return Err(error);
         }
     }
-    match wait_for_child_until(deadline, || child.try_wait()) {
+    match wait_for_child_until(deadline, Instant::now, || child.try_wait()) {
         Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
             child.kill()?;
-            wait_for_child_until(Instant::now() + REAP_GRACE, || child.try_wait())
+            wait_for_child_until(Instant::now() + REAP_GRACE, Instant::now, || child.try_wait())
         }
         outcome => outcome,
     }
@@ -71,13 +71,14 @@ pub(super) fn terminate_child(child: &mut Child, deadline: Instant) -> std::io::
 
 pub(super) fn wait_for_child_until(
     deadline: Instant,
+    now: impl Fn() -> Instant,
     mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
 ) -> std::io::Result<()> {
     loop {
         if try_wait()?.is_some() {
             return Ok(());
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
@@ -93,7 +94,8 @@ mod tests {
     #[test]
     fn an_unreaped_child_times_out_without_another_probe() {
         let mut probes = 0;
-        let error = wait_for_child_until(Instant::now(), || {
+        let deadline = Instant::now();
+        let error = wait_for_child_until(deadline, || deadline, || {
             probes += 1;
             if probes == 1 {
                 Ok(None)

@@ -43,6 +43,7 @@ const settingsLabels=${JSON.stringify(Object.fromEntries(sections.map(([id,label
 const settingsNames=['general','memory','members','devices','connections','usage','apps','improvements','permissions','advanced'];
 const settingsStale={},settingsGen={},settingsPending=new Set(),settingsUnknown=new Set(),settingsMemberUnknown=new Map(),settingsDeviceUnknown=new Map(),settingsConnectionUnknown=new Map();
 let settingsDesktop=null,settingsDesktopGeneration=0,settingsDesktopBusy=false,settingsDesktopSaving=null,settingsDesktopUnknown=false;
+let settingsMenuBarItem=null,settingsMenuBarReading=false,settingsMenuBarBusy=false,settingsMenuBarError=false;
 let settingsConnectionLifecycle=null,settingsKeyConnection='',settingsMembers=null,settingsDevices=null,settingsDataEpoch=-1,settingsDataFeed='',settingsDevicePicker=false,settingsActionError='';
 function settingsInvalidate(){settingsDesktop=null;settingsDesktopGeneration++;settingsDataEpoch=-1;settingsUsage=null;settingsConnectionLifecycle=null;settingsKeyConnection='';settingsMembers=null;settingsDevices=null;settingsCatalog=null;settingsApps=null;settingsSkills=null;settingsMission=null;for(const name of settingsNames)settingsGen[name]=(settingsGen[name]||0)+1;if(!$('page-settings').hidden)renderSettings();}
 let settingsUsage=null,settingsBudgetDraft=null,settingsBudgetStatus='';
@@ -61,6 +62,7 @@ async function settingsLoad(name){
  const gen=settingsGen[name]=(settingsGen[name]||0)+1,catalogGen=settingsGen.catalog||0,reconcileUnknown=settingsGroupUnknown,epoch=connectionEpoch,feed=chatView&&chatView.feedId,read=async path=>{const body=await settingsRead(path,'settings:'+name+':'+path);if(gen!==settingsGen[name]||epoch!==connectionEpoch||feed!==(chatView&&chatView.feedId)||path==='/connections'&&catalogGen!==(settingsGen.catalog||0))throw settingsStale;if(body?.feedId&&feed&&body.feedId!==feed){settingsInvalidate();throw settingsStale;}return body;};
  try{
  if(name==='usage'){settingsUsage=null;if(settingsShown===name)renderSettings();const usage=await read('/assistant/usage');settingsUsage=usage&&usage.feedId===(chatView||chatRep)?.feedId&&Number.isSafeInteger(usage.revision)&&usage.unit==='output-tokens'?usage:null;}
+ if(name==='general')void settingsMenuBarLoad();
  if(['general','devices','connections'].includes(name))await settingsDesktopLoad();
  if(gen!==settingsGen[name]||epoch!==connectionEpoch||feed!==(chatView&&chatView.feedId))return;
  if(name==='general')await schedulesLoad();
@@ -143,23 +145,38 @@ async function settingsDesktopLoad(){
  catch{if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktop=null;}
  if(!$('shell-profile').hidden)settingsDesktopProfile();
 }
-async function settingsDesktopSave(value,preference='saveNotifications'){
- if(!window.massionDesktop?.[preference]||settingsDesktopBusy||settingsDesktopUnknown||!settingsDesktop||settingsDesktop.restartStatus!=='idle')return;
- settingsDesktopBusy=true;settingsDesktopSaving=preference;const generation=++settingsDesktopGeneration,epoch=connectionEpoch;renderSettings();
- try{
-  const result=await window.massionDesktop[preference](value);
-  if(generation===settingsDesktopGeneration&&epoch===connectionEpoch){
-   settingsDesktop=preference==='saveMenuBarItem'?{...settingsDesktop,showMenuBarItem:result}:{...result,showMenuBarItem:settingsDesktop.showMenuBarItem};
-  }
- }
- catch{if(preference==='saveNotifications'&&generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktopUnknown=true;}
+async function settingsDesktopSave(value){
+ if(!window.massionDesktop?.saveNotifications||settingsDesktopBusy||settingsDesktopUnknown||!settingsDesktop||settingsDesktop.restartStatus!=='idle')return;
+ settingsDesktopBusy=true;settingsDesktopSaving='saveNotifications';const generation=++settingsDesktopGeneration,epoch=connectionEpoch;renderSettings();
+ try{const result=await window.massionDesktop.saveNotifications(value);if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktop=result;}
+ catch{if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktopUnknown=true;}
  finally{settingsDesktopBusy=false;settingsDesktopSaving=null;if(epoch===connectionEpoch)renderSettings();}
+}
+async function settingsMenuBarLoad(refresh=false){
+ if(!window.massionDesktop?.getMenuBarItem||settingsMenuBarReading||(!refresh&&settingsMenuBarItem!==null))return;
+ settingsMenuBarReading=true;
+ try{
+  const value=await window.massionDesktop.getMenuBarItem();
+  if(typeof value!=='boolean')return;
+  settingsMenuBarItem=value;
+ }catch{}finally{settingsMenuBarReading=false;if(settingsShown==='general')renderSettings();}
+}
+async function settingsMenuBarSave(){
+ if(!window.massionDesktop?.saveMenuBarItem||settingsMenuBarBusy||settingsMenuBarReading||typeof settingsMenuBarItem!=='boolean')return;
+ settingsMenuBarBusy=true;settingsMenuBarError=false;renderSettings();
+ try{settingsMenuBarItem=await window.massionDesktop.saveMenuBarItem(!settingsMenuBarItem);}
+ catch{settingsMenuBarError=true;}
+ finally{
+  settingsMenuBarBusy=false;
+  if(settingsMenuBarError)void settingsMenuBarLoad(true);
+  if(settingsShown==='general')renderSettings();
+ }
 }
 function settingsRestartButton(id='settings-restart'){const button=chatButton(copy('settings.button.05'),settingsDesktopRestart);button.id=id;button.disabled=settingsDesktopBusy||!settingsDesktop||settingsDesktop.restartStatus!=='idle';return button;}
 async function settingsDesktopRestart(){
  if(settingsDesktopBusy||!settingsDesktop||settingsDesktop.restartStatus!=='idle')return;
  settingsDesktopBusy=true;const generation=++settingsDesktopGeneration,epoch=connectionEpoch;renderSettings();
- try{const result=await window.massionDesktop.restart();if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktop={...result,showMenuBarItem:settingsDesktop.showMenuBarItem};}
+ try{const result=await window.massionDesktop.restart();if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktop=result;}
  catch{if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktop={...settingsDesktop,restartStatus:'unknown'};}
  finally{settingsDesktopBusy=false;if(epoch===connectionEpoch)renderSettings();}
 }
@@ -173,13 +190,18 @@ function settingsGeneralView(){
  for(const [value,label] of choices){const o=element('option',label);o.value=value;o.selected=settingsDesktop?value===(settingsDesktop.notifications?'on':'off'):true;notifications.append(o);}
  notifications.value=settingsDesktop?(settingsDesktop.notifications?'on':'off'):'';notifications.disabled=!settingsDesktop||settingsDesktopBusy||settingsDesktopUnknown||settingsDesktop.restartStatus!=='idle';notifications.addEventListener('change',()=>settingsDesktopSave(notifications.value==='on'));
  const notificationRow=settingsRow(copy('settings.combobox.02'),'',notifications);if(settingsDesktopSaving==='saveNotifications'){notificationRow.setAttribute('aria-busy','true');const status=element('span',copy('ui.reason-settings-pending'));status.setAttribute('role','status');notificationRow.children[0].append(status);}rows.push(notificationRow);
- if(typeof settingsDesktop?.showMenuBarItem==='boolean'){
+ if(typeof settingsMenuBarItem==='boolean'&&window.massionDesktop?.saveMenuBarItem){
   const label=copy('ui.settings.menu-bar-item'),toggle=element('button',undefined,'switch');
-  toggle.id='settings-menu-bar-item';toggle.type='button';toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',label);toggle.setAttribute('aria-checked',String(settingsDesktop.showMenuBarItem));
-  toggle.disabled=!window.massionDesktop?.saveMenuBarItem||settingsDesktopUnknown||settingsDesktop.restartStatus!=='idle';
-  if(settingsDesktopBusy)toggle.setAttribute('aria-disabled','true');
-  toggle.addEventListener('click',()=>settingsDesktopSave(!settingsDesktop.showMenuBarItem,'saveMenuBarItem'));
-  const row=settingsRow(label,'',toggle);if(settingsDesktopSaving==='saveMenuBarItem')row.setAttribute('aria-busy','true');rows.push(row);
+  toggle.id='settings-menu-bar-item';toggle.type='button';toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',label);toggle.setAttribute('aria-checked',String(settingsMenuBarItem));
+  if(settingsMenuBarBusy||settingsMenuBarReading)toggle.setAttribute('aria-disabled','true');
+  toggle.addEventListener('click',settingsMenuBarSave);
+  const row=settingsRow(label,'',toggle);
+  if(settingsMenuBarBusy)row.setAttribute('aria-busy','true');
+  if(settingsMenuBarError){
+   const status=element('span',copy('ui.settings.menu-bar-save-failed'));status.id='settings-menu-bar-error';status.setAttribute('role','status');
+   toggle.setAttribute('aria-describedby',status.id);row.children[0].append(status);
+  }
+  rows.push(row);
  }
  const version=settingsRow(copy('settings.heading.04'),'',element('span',settingsDesktop?.installedVersion||copy('ui.settings.unknown-value'),'set-side'));rows.push(version);
  if(settingsDesktop?.restartRequired){const status=element('span',copy('settings.status.01'),'set-side');status.setAttribute('role','status');version.append(status,settingsRestartButton());}

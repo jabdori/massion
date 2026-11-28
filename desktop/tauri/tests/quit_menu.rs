@@ -5,5 +5,5 @@ mod host;
 
 fn main() {
     #[cfg(target_os = "macos")]
-    host::menu_bar_tests::run();
+    host::menu_bar_tests::run(std::time::Instant::now);
 }

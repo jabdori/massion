@@ -1,20 +1,36 @@
 use super::*;
 use objc2::rc::Retained;
-use objc2::runtime::{Imp, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{sel, ClassType, MainThreadMarker};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSStatusItem};
+use objc2_app_kit::{
+    NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem, NSStatusItem, NSWindow,
+};
 use std::cell::RefCell;
 use std::future::Future;
 use tauri::menu::MenuItemKind;
 use tauri::test::{mock_context, noop_assets};
 
 pub(super) struct Effects {
-    pub(super) revealed: mpsc::Sender<()>,
     pub(super) draining: mpsc::Sender<Arc<QuitAttempt>>,
+    pub(super) fail_commit: Arc<AtomicBool>,
 }
 
 thread_local! {
     static ATTACHED: RefCell<Option<Retained<NSMenu>>> = const { RefCell::new(None) };
+    static WINDOW_CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Restore<'a>(&'a objc2::runtime::Method, Imp);
+
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        unsafe { self.0.set_implementation(self.1) };
+    }
+}
+
+unsafe fn replace_method(class: &AnyClass, selector: Sel, replacement: Imp) -> Restore<'_> {
+    let method = class.instance_method(selector).unwrap();
+    Restore(method, unsafe { method.set_implementation(replacement) })
 }
 
 // Observe the menu that the real tray asks AppKit to pop up, without opening it.
@@ -26,33 +42,32 @@ fn attached_menu(app: &AppHandle) -> Option<Retained<NSMenu>> {
     }
 
     let tray = app.tray_by_id(menu_bar::TRAY_ID).unwrap();
-    let method = NSStatusItem::class()
-        .instance_method(sel!(setMenu:))
-        .unwrap();
-    struct Restore<'a>(&'a objc2::runtime::Method, Imp);
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            unsafe { self.0.set_implementation(self.1) };
-        }
-    }
-    // The windowless harness owns the AppKit main thread and restores the method before dispatch.
-    let original = unsafe {
-        method.set_implementation(std::mem::transmute(
-            capture as unsafe extern "C-unwind" fn(_, _, _),
-        ))
+    // The harness owns the AppKit main thread and restores the method before dispatch.
+    let _restore = unsafe {
+        replace_method(
+            NSStatusItem::class(),
+            sel!(setMenu:),
+            std::mem::transmute(capture as unsafe extern "C-unwind" fn(_, _, _)),
+        )
     };
-    let _restore = Restore(method, original);
     tray.with_inner_tray_icon(|tray| tray.show_menu()).unwrap();
     ATTACHED.with(|slot| slot.take())
 }
 
-fn until<T>(app: &mut tauri::App, what: &str, mut observe: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(5);
+type Clock = fn() -> Instant;
+
+fn until<T>(
+    app: &mut tauri::App,
+    now: Clock,
+    what: &str,
+    mut observe: impl FnMut() -> Option<T>,
+) -> T {
+    let deadline = now() + Duration::from_secs(5);
     loop {
         if let Some(value) = observe() {
             return value;
         }
-        assert!(Instant::now() < deadline, "{what}");
+        assert!(now() < deadline, "{what}");
         #[allow(deprecated)]
         app.run_iteration(|_, _| {});
     }
@@ -60,13 +75,14 @@ fn until<T>(app: &mut tauri::App, what: &str, mut observe: impl FnMut() -> Optio
 
 fn command<T: Send + 'static>(
     app: &mut tauri::App,
+    now: Clock,
     request: impl Future<Output = T> + Send + 'static,
 ) -> T {
     let (send, receive) = mpsc::channel();
     tauri::async_runtime::spawn(async move {
         send.send(request.await).unwrap();
     });
-    until(app, "native settings command did not return", || {
+    until(app, now, "native settings command did not return", || {
         receive.try_recv().ok()
     })
 }
@@ -78,88 +94,211 @@ fn activate(app: &NSApplication, item: &NSMenuItem) {
     });
 }
 
-pub(crate) fn run() {
-    let saved_off = std::env::args().any(|argument| argument == "--saved-off");
-    if !saved_off {
-        // Wry installs a process-wide menu event proxy. A separate harness process tests a cold start.
+fn assert_legacy_settings_available(app: &mut tauri::App, now: Clock) {
+    use std::io::{BufRead, BufReader};
+    let relay = cannot_start_tests::MockRelay::new();
+    let (client, mut peer) = relay.connect_client();
+    let handle = app.handle().clone();
+    *handle.state::<HostState>().client.lock().unwrap() = Some(client.clone());
+    let (send, reply) = mpsc::channel();
+    tauri::async_runtime::spawn(async move {
+        let _ = send.send(desktop_settings(handle).await);
+    });
+    let mut line = String::new();
+    BufReader::new(&mut peer).read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["path"], "/desktop/settings");
+    let legacy = serde_json::json!({
+        "installedVersion": "0.9.0", "notifications": false,
+        "restartRequired": false, "restartStatus": "idle", "update": "unknown",
+        "showMenuBarItem": true
+    });
+    writeln!(
+        peer,
+        "{}",
+        serde_json::json!({
+            "id": request["id"], "status": 200, "body": legacy.to_string()
+        })
+    )
+    .unwrap();
+    let reply = until(
+        app,
+        now,
+        "relay settings must return while the preference path is blocked",
+        || reply.try_recv().ok(),
+    )
+    .unwrap();
+    let view: Value = serde_json::from_str(&reply).unwrap();
+    assert!(
+        view.get("showMenuBarItem").is_none(),
+        "an older screen must not render an incompatible switch"
+    );
+    let mut expected = legacy;
+    expected.as_object_mut().unwrap().remove("showMenuBarItem");
+    assert_eq!(view, expected);
+    client.disconnect();
+    *app.state::<HostState>().client.lock().unwrap() = None;
+}
+
+// Tao uses the same selector for show and focus. Simulate visibility and
+// minimization at the AppKit boundary so all three Tauri calls are observable.
+fn trace_window_calls() -> [Restore<'static>; 5] {
+    type WindowAction = unsafe extern "C-unwind" fn(&NSWindow, Sel, *mut AnyObject);
+    type WindowQuery = unsafe extern "C-unwind" fn(&NSWindow, Sel) -> Bool;
+    type Activate = unsafe extern "C-unwind" fn(&NSApplication, Sel, Bool);
+    unsafe extern "C-unwind" fn order(_: &NSWindow, _: Sel, _: *mut AnyObject) {
+        WINDOW_CALLS.with(|calls| calls.borrow_mut().push("order front"));
+    }
+    unsafe extern "C-unwind" fn restore(_: &NSWindow, _: Sel, _: *mut AnyObject) {
+        WINDOW_CALLS.with(|calls| calls.borrow_mut().push("deminiaturize"));
+    }
+    unsafe extern "C-unwind" fn minimized(_: &NSWindow, _: Sel) -> Bool {
+        Bool::new(WINDOW_CALLS.with(|calls| !calls.borrow().contains(&"deminiaturize")))
+    }
+    unsafe extern "C-unwind" fn visible(_: &NSWindow, _: Sel) -> Bool {
+        Bool::new(WINDOW_CALLS.with(|calls| calls.borrow().contains(&"order front")))
+    }
+    unsafe extern "C-unwind" fn focus(_: &NSApplication, _: Sel, _: Bool) {
+        WINDOW_CALLS.with(|calls| calls.borrow_mut().push("activate"));
+    }
+    unsafe {
+        [
+            replace_method(
+                NSWindow::class(),
+                sel!(makeKeyAndOrderFront:),
+                std::mem::transmute(order as WindowAction),
+            ),
+            replace_method(
+                NSWindow::class(),
+                sel!(deminiaturize:),
+                std::mem::transmute(restore as WindowAction),
+            ),
+            replace_method(
+                NSWindow::class(),
+                sel!(isMiniaturized),
+                std::mem::transmute(minimized as WindowQuery),
+            ),
+            replace_method(
+                NSWindow::class(),
+                sel!(isVisible),
+                std::mem::transmute(visible as WindowQuery),
+            ),
+            replace_method(
+                NSApplication::class(),
+                sel!(activateIgnoringOtherApps:),
+                std::mem::transmute(focus as Activate),
+            ),
+        ]
+    }
+}
+
+pub(crate) fn run(now: Clock) {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--menu-scenario")) {
+        let scenario = args.next().unwrap().into_string().unwrap();
+        run_scenario(&scenario, args.next().unwrap().into(), now);
+        return;
+    }
+    for scenario in ["migration", "saved-off", "default"] {
+        // Every AppKit scenario can be stopped by a parent that owns its temporary files.
+        let directory = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--saved-off")
+            .args(["--menu-scenario", scenario])
+            .arg(directory.path())
             .spawn()
             .unwrap();
         let mut exit = None;
-        let status =
-            recovery::wait_for_child_until(Instant::now() + Duration::from_secs(10), || {
-                exit = child.try_wait()?;
-                Ok(exit)
-            });
+        let status = recovery::wait_for_child_until(now() + Duration::from_secs(20), now, || {
+            exit = child.try_wait()?;
+            Ok(exit)
+        });
         if status.is_err() {
             let _ = child.kill();
-            let _ = recovery::wait_for_child_until(Instant::now() + Duration::from_secs(2), || {
+            let _ = recovery::wait_for_child_until(now() + Duration::from_secs(2), now, || {
                 child.try_wait()
             });
         }
-        status.expect("saved-off startup child must finish");
-        assert!(exit.unwrap().success());
+        status.unwrap_or_else(|error| panic!("{scenario} native scenario did not finish: {error}"));
+        assert!(exit.unwrap().success(), "{scenario} native scenario failed");
     }
+}
+
+fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
     let mtm = MainThreadMarker::new().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let data_dir = directory.path().to_owned();
     let preference = data_dir.join("menu-bar-item.json");
     let notifications = data_dir.join("notifications.json");
-    std::fs::write(&notifications, b"{\"notifications\":false}\n").unwrap();
-    if saved_off {
+    let legacy: &[u8] = match scenario {
+        "migration" => br#"{"notifications":true,"showMenuBarItem":false}"#,
+        "saved-off" => br#"{"notifications":true,"showMenuBarItem":true}"#,
+        _ => br#"{"notifications":false}"#,
+    };
+    std::fs::write(&notifications, legacy).unwrap();
+    if scenario == "saved-off" {
         std::fs::write(&preference, b"false\n").unwrap();
     }
-    let (reveal, revealed) = mpsc::channel();
     let (drain, draining) = mpsc::channel();
     let (dispatched, dispatch_state) = mpsc::channel();
-    let revealed = Arc::new(Mutex::new(revealed));
-    let reveal_at_dispatch = revealed.clone();
-    let mut app = desktop_setup(
-        tauri::Builder::default().manage(HostState {
+    let (resume_lookup, pause_lookup) = mpsc::channel();
+    let fail_commit = Arc::new(AtomicBool::new(false));
+    let mut app = build_desktop(
+        mock_context(noop_assets()),
+        HostState {
             menu_test: Some(Effects {
-                revealed: reveal,
                 draining: drain,
+                fail_commit: fail_commit.clone(),
             }),
             ..HostState::default()
-        }),
-        |_| Ok(()),
-        move |_| Ok(data_dir),
+        },
+        |app| {
+            tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
+                .visible(false)
+                .build()?;
+            Ok(())
+        },
+        move |_| {
+            assert!(
+                MainThreadMarker::new().is_none(),
+                "the preference path is resolved off the main thread"
+            );
+            pause_lookup
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the harness resumes path lookup");
+            Ok(data_dir)
+        },
     )
-    .on_menu_event(move |_, event| {
+    .unwrap();
+    app.on_menu_event(move |_, event| {
         if event.id() == menu_bar::OPEN_ITEM_ID {
             dispatched
-                .send(reveal_at_dispatch.lock().unwrap().try_recv().is_ok())
+                .send(WINDOW_CALLS.with(|calls| !calls.borrow().is_empty()))
                 .unwrap();
         }
-    })
-    .build(mock_context(noop_assets()))
-    .unwrap();
+    });
     #[allow(deprecated)]
     app.run_iteration(|_, _| {});
+    if scenario == "default" {
+        assert_legacy_settings_available(&mut app, now);
+    }
+    let _ = resume_lookup.send(());
     let handle = app.handle().clone();
-    let old_supervisor = r#"{"installedVersion":"0.9.0","notifications":false,"restartRequired":false,"restartStatus":"idle","update":"unknown"}"#;
-    let startup = command(&mut app, {
+    let startup = command(&mut app, now, {
         let handle = handle.clone();
-        async move { settings_with_menu_bar(&handle, old_supervisor).await }
+        async move { desktop_menu_bar_item(handle).await }
     })
-    .expect("desktop setup starts the native settings owner");
-    let startup: Value = serde_json::from_str(&startup).unwrap();
+    .expect("desktop startup starts the native settings owner");
     let present = || handle.tray_by_id(menu_bar::TRAY_ID).is_some();
-    if saved_off {
-        assert_eq!(
-            startup["showMenuBarItem"], false,
-            "saved off is reported by the host"
-        );
+    if scenario != "default" {
+        assert!(!startup, "{scenario} must use the saved off value");
         assert!(!present(), "a disabled startup does not build the item");
+        assert_eq!(
+            std::fs::read(&preference).unwrap(),
+            b"false\n",
+            "{scenario} must persist off"
+        );
+        assert_eq!(std::fs::read(&notifications).unwrap(), legacy);
         return;
     }
-    assert_eq!(
-        startup["showMenuBarItem"], true,
-        "missing menu preference defaults to on"
-    );
-    assert_eq!(startup["notifications"], false);
-    assert_eq!(startup["restartRequired"], false);
+    assert!(startup, "missing menu preference defaults to on");
     assert!(present(), "startup installs the tray");
 
     handle
@@ -210,9 +349,11 @@ pub(crate) fn run() {
         copy["ui.desktop.menu-bar.quit"]["ko"].as_str().unwrap()
     );
 
+    let trace = trace_window_calls();
     activate(&native, &open);
     let ran_inline = until(
         &mut app,
+        now,
         "Open did not reach the registered menu handler",
         || dispatch_state.try_recv().ok(),
     );
@@ -220,11 +361,15 @@ pub(crate) fn run() {
         !ran_inline,
         "Open returned before invoking the window operation"
     );
-    until(
-        &mut app,
-        "Open did not call the product window operation",
-        || revealed.lock().unwrap().try_recv().ok(),
+    until(&mut app, now, "Open did not call the Tauri window", || {
+        WINDOW_CALLS.with(|calls| (!calls.borrow().is_empty()).then_some(()))
+    });
+    assert_eq!(
+        WINDOW_CALLS.with(|calls| calls.take()),
+        ["order front", "deminiaturize", "order front", "activate"],
+        "Open runs show, unminimize, and set_focus through Tauri"
     );
+    drop(trace);
 
     for (item, message) in [
         (&quit, "tray Quit did not call the product quit entry point"),
@@ -234,7 +379,7 @@ pub(crate) fn run() {
         ),
     ] {
         activate(&native, item);
-        let attempt = until(&mut app, message, || draining.try_recv().ok());
+        let attempt = until(&mut app, now, message, || draining.try_recv().ok());
         let state = handle.state::<HostState>();
         let mut quit = state.quit.lock().unwrap();
         assert!(is_current_quit(&quit, &attempt));
@@ -246,20 +391,33 @@ pub(crate) fn run() {
 
     let save = |app: &mut tauri::App, value| {
         let handle = handle.clone();
-        command(app, async move {
+        command(app, now, async move {
             desktop_save_menu_bar_item(handle, value).await
         })
     };
+    assert!(save(&mut app, true).unwrap());
+    fail_commit.store(true, Ordering::SeqCst);
+    assert!(save(&mut app, false).is_err());
+    assert!(present(), "a rejected disable keeps the original item");
+    assert_eq!(
+        std::fs::read(&preference).unwrap(),
+        b"true\n",
+        "a rejected disable keeps the stored on value"
+    );
+    fail_commit.store(false, Ordering::SeqCst);
     assert!(!save(&mut app, false).unwrap());
     assert!(!present(), "turning off the menu removes the status item");
     assert_eq!(std::fs::read(&preference).unwrap(), b"false\n");
 
-    // Force the rename to fail after the tray is built, and observe its rollback.
-    std::fs::remove_file(&preference).unwrap();
-    std::fs::create_dir(&preference).unwrap();
+    fail_commit.store(true, Ordering::SeqCst);
     assert!(save(&mut app, true).is_err());
     assert!(!present(), "a rejected enable removes the uncommitted tray");
-    std::fs::remove_dir(&preference).unwrap();
+    assert_eq!(
+        std::fs::read(&preference).unwrap(),
+        b"false\n",
+        "a rejected enable keeps the stored off value"
+    );
+    fail_commit.store(false, Ordering::SeqCst);
 
     assert!(save(&mut app, true).unwrap());
     assert!(
@@ -267,10 +425,7 @@ pub(crate) fn run() {
         "turning the menu back on installs the status item"
     );
     assert_eq!(std::fs::read(&preference).unwrap(), b"true\n");
-    assert_eq!(
-        std::fs::read(&notifications).unwrap(),
-        b"{\"notifications\":false}\n"
-    );
+    assert_eq!(std::fs::read(&notifications).unwrap(), legacy);
     assert!(!save(&mut app, false).unwrap());
 }
 

@@ -4,6 +4,7 @@ fn main() {
     let attributes = tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "desktop_settings",
+            "desktop_menu_bar_item",
             "desktop_save_notifications",
             "desktop_save_menu_bar_item",
             "desktop_restart",
