@@ -37,13 +37,13 @@ export function scheduleWorkProducer(assistant:Pick<AssistantService,'send'|'rea
   const turn=result.turn;
   if(!turn||turn.status==='pending'||turn.status==='unknown'||turn.outcome?.work.status==='unknown')return null;
   ensure(turn.status==='answered','Scheduled Work was not admitted');
+  // The send already recorded an admitted Work's run refusal, so it is handled before any later read.
+  if(turn.outcome?.work.status==='admitted'&&turn.outcome.run.status!=='requested')throw new ScheduleRunRefused(turn.outcome.run.diagnostics[0]?.code??'not_started');
   const number=result.message.value.segment,view=await assistant.read(number).catch(()=>null),work=view?.turns.find(t=>t.id===turn.id);
   if(!turn.outcome&&(!work||work.status!=='answered'||work.proposal))return null;
   ensure(turn.outcome?.work.status==='admitted','Scheduled Work was not admitted');
   if(!work?.work||work.work.unknown)return null;
   if(input.memberId!==undefined&&work.work.memberId!==input.memberId)return null;
-  const run=turn.outcome.run;
-  if(run.status!=='requested')throw new ScheduleRunRefused(run.diagnostics[0]?.code??'not_started');
   return {turnIds:[turn.id],segment:number,...(input.memberId===undefined?{}:{sourceThread:''})};
  };
 }
@@ -208,7 +208,8 @@ export class SchedulesService {
   if(action!=='run')return this.#dispatch(commandId,owner,{type:action==='pause'?'pause-schedule':'resume-schedule',scheduleId},this.#ownerStore);
   ensure(!Object.hasOwn(input,'retryOf')||id(input.retryOf),'Exact schedule action fields required');
   const runId=manualRunId(commandId),started=await this.#dispatch(HOST_STEPS['start-run']+runId,host,{type:'start-run',scheduleId,runId,manual:true,...Object.hasOwn(input,'retryOf')?{retryOf:input.retryOf as string}:{}},this.#ownerStore);
-  if(started.status==='committed')await this.#run(scheduleId,runId);return started;
+  // The failure write's result replaces the start's success, so the caller is told when the failure was not stored.
+  const failure=started.status==='committed'?await this.#run(scheduleId,runId):undefined;return failure??started;
  }
  /** The host scheduler: a due slot starts a run, or with no budget left records `Budget reached` and pauses. Returns the runs it started. */
  async tick():Promise<string[]>{
@@ -219,8 +220,8 @@ export class SchedulesService {
    }catch(error){if(!(error instanceof DomainError)||error.code!=='conflict')throw error;}}}
   finally{this.#ticking=false;}return ran;
  }
- /** Reads the conversation once and finishes the run; a failed read fails it. An unknown commit is left as it is: the run reads as unknown after its deadline and is never run again. */
- async #run(scheduleId:string,runId:string){
+ /** Reads the conversation once and finishes the run; a failed read fails it. Returns the failure write's result, and a failure write that throws is not caught, so the manual caller learns when the failure was not stored. An unknown commit is left as it is: the run reads as unknown after its deadline and is never run again. */
+ async #run(scheduleId:string,runId:string):Promise<CommitResult<SchedulesState>|undefined>{
   const schedule=(await this.#state())?.value.schedules.find(s=>s.id===scheduleId),run=schedule?.runs.find(r=>r.id===runId);
   if(!schedule||run?.state!=='started'||this.#clock()>=run.deadlineAt)return;
   let turnIds:string[],segment=0,sourceThread:string|undefined;
@@ -241,7 +242,7 @@ export class SchedulesService {
    if(schedule.kind!=='briefing'&&!(error instanceof DomainError)){this.#unsettled=true;return;}
    const unavailable=schedule.kind==='briefing'?'Briefing unavailable':'Scheduled Work unavailable';
    const reason=error instanceof ScheduleRunRefused?error.message:unavailable;
-   await this.#dispatch(HOST_STEPS['fail-run']+runId,host,{type:'fail-run',scheduleId,runId,reason}).catch(()=>{});return;
+   return this.#dispatch(HOST_STEPS['fail-run']+runId,host,{type:'fail-run',scheduleId,runId,reason});
   }
   await this.#dispatch(HOST_STEPS['finish-run']+runId,host,{type:'finish-run',scheduleId,runId,turnIds,segment,...(sourceThread===undefined?{}:{sourceThread})}).catch(()=>{});
  }

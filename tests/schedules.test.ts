@@ -7,7 +7,7 @@ import {tempRoot} from './support/temp-root.ts';
 import {join} from 'node:path';
 import {createHostConnections,parseHostManifest} from '../src/host-connections.ts';
 import {CommitOutcomeUnknownError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
-import type {Store} from '../src/storage.ts';
+import type {CommitInput,Store} from '../src/storage.ts';
 import {ProductService} from '../src/product.ts';
 import {AssistantService} from '../src/assistant-service.ts';
 import {validateMissionJournalLineage} from '../src/backup-lineage.ts';
@@ -259,6 +259,51 @@ test('a due schedule records the refusal when another Work holds the run slot',{
  assert.deepEqual(await s.tick(),[]);
  const work=(await f.assistant.read()).turns.find(t=>t.work?.title==='Price check')?.work;
  assert.equal(work?.started,false,'the admitted Work is still available to start from its card');
+});
+
+test('a due schedule still records the refusal when the producer cannot read the conversation again',{timeout:10000},async t=>{
+ const gate=new EventEmitter(),f=await setup(t,undefined,async()=>{
+  const resume=once(gate,'resume',{signal:t.signal});gate.emit('entered');await resume;
+ });
+ // Only the read after the send fails; the head read before it still succeeds.
+ const producer=scheduleWorkProducer({send:f.assistant.send.bind(f.assistant),read:async(n?:number)=>{if(n!==undefined)throw new Error('re-read failed');return f.assistant.read(n);}});
+ const s=new SchedulesService(f.store,n=>f.assistant.read(n),f.now,f.store,producer);
+ await s.act({commandId:'create-price',action:'create',kind:'price-watch',minute:540,offset:0,budget:{runs:2}});
+ f.setNow((await s.read()).schedules[0]!.nextAt);
+ const entered=once(gate,'entered',{signal:t.signal}),first=f.say('Please sort the supplied receipts','Receipt sort');
+ try{
+  await Promise.race([entered,first.then(()=>assert.fail('The first Work finished before its executor was held'))]);
+  f.queueWork('Price check');
+  await s.tick();
+  const run=((await f.store.load(SCHEDULES_ID))!.value as SchedulesState).schedules[0]!.runs[0]!;
+  assert.deepEqual([run.state,run.reason,s.unsettled],['failed','host_busy',false]);
+ }finally{gate.emit('resume');await first;}
+});
+
+test('Run now does not report success when the failure write throws',async t=>{
+ const f=await setup(t);let failures=0;
+ const store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:CommitInput<any>)=>{if(input.commandId.startsWith('assistant-schedule-fail:')){failures++;throw new Error('fail-run write failed');}return target.commit(input);};const v=Reflect.get(target,key);return typeof v==='function'?v.bind(target):v;}}) as Store<Mission>;
+ const s=new SchedulesService(store,async()=>{throw new Error('read failed');},f.now);
+ await s.act({commandId:'create-briefing',action:'create',minute:480,offset:540,budget:{runs:2}});
+ const id=(await s.read()).schedules[0]!.id;
+ await assert.rejects(s.act({commandId:'run-briefing',action:'run',scheduleId:id}),/fail-run write failed/);
+ const run=((await f.store.load(SCHEDULES_ID))!.value as SchedulesState).schedules[0]!.runs[0]!;
+ assert.deepEqual([run.state,failures],['started',1],'the failure write was refused, so the run stays started');
+});
+
+test('Run now does not report success when the failure write exhausts its revision retries',async t=>{
+ const f=await setup(t);let moved=0;
+ // Another writer moves the schedules aggregate before each failure write, so the store itself answers with a revision conflict.
+ const store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:CommitInput<any>)=>{
+  if(input.commandId.startsWith('assistant-schedule-fail:')){const current=(await target.load(SCHEDULES_ID))!;await target.commit({id:SCHEDULES_ID,expectedRevision:input.expectedRevision,commandId:'moved-'+moved++,fingerprint:'moved',value:current.value,events:[],outbox:[]});}
+  return target.commit(input);};const v=Reflect.get(target,key);return typeof v==='function'?v.bind(target):v;}}) as Store<Mission>;
+ const s=new SchedulesService(store,async()=>{throw new Error('read failed');},f.now);
+ await s.act({commandId:'create-briefing',action:'create',minute:480,offset:540,budget:{runs:2}});
+ const id=(await s.read()).schedules[0]!.id;
+ const result=await s.act({commandId:'run-briefing',action:'run',scheduleId:id});
+ assert.ok(result.status==='conflict','Run now answers with the conflict');assert.equal(result.reason,'revision');assert.equal(moved,3,'every retry met a revision another writer had moved');
+ const run=((await f.store.load(SCHEDULES_ID))!.value as SchedulesState).schedules[0]!.runs[0]!;
+ assert.equal(run.state,'started','the failure was not stored, so the conflict is what happened');
 });
 
 test('a due schedule records done when the run slot is free',{timeout:10000},async t=>{
