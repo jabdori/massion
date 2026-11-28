@@ -43,7 +43,7 @@ const settingsLabels=${JSON.stringify(Object.fromEntries(sections.map(([id,label
 const settingsNames=['general','memory','members','devices','connections','usage','apps','improvements','permissions','advanced'];
 const settingsStale={},settingsGen={},settingsPending=new Set(),settingsUnknown=new Set(),settingsMemberUnknown=new Map(),settingsDeviceUnknown=new Map(),settingsConnectionUnknown=new Map();
 let settingsDesktop=null,settingsDesktopGeneration=0,settingsDesktopBusy=false,settingsDesktopSaving=null,settingsDesktopUnknown=false;
-let settingsMenuBarItem=null,settingsMenuBarReading=false,settingsMenuBarBusy=false,settingsMenuBarError=false;
+let settingsMenuBarItem=null,settingsMenuBarNeedsRead=true,settingsMenuBarReading=false,settingsMenuBarBusy=false,settingsMenuBarError=false;
 let settingsConnectionLifecycle=null,settingsKeyConnection='',settingsMembers=null,settingsDevices=null,settingsDataEpoch=-1,settingsDataFeed='',settingsDevicePicker=false,settingsActionError='';
 function settingsInvalidate(){settingsDesktop=null;settingsDesktopGeneration++;settingsDataEpoch=-1;settingsUsage=null;settingsConnectionLifecycle=null;settingsKeyConnection='';settingsMembers=null;settingsDevices=null;settingsCatalog=null;settingsApps=null;settingsSkills=null;settingsMission=null;for(const name of settingsNames)settingsGen[name]=(settingsGen[name]||0)+1;if(!$('page-settings').hidden)renderSettings();}
 let settingsUsage=null,settingsBudgetDraft=null,settingsBudgetStatus='';
@@ -152,25 +152,37 @@ async function settingsDesktopSave(value){
  catch{if(generation===settingsDesktopGeneration&&epoch===connectionEpoch)settingsDesktopUnknown=true;}
  finally{settingsDesktopBusy=false;settingsDesktopSaving=null;if(epoch===connectionEpoch)renderSettings();}
 }
-async function settingsMenuBarLoad(refresh=false){
- if(!window.massionDesktop?.getMenuBarItem||settingsMenuBarReading||(!refresh&&settingsMenuBarItem!==null))return;
- settingsMenuBarReading=true;
+async function settingsMenuBarLoad(){
+ if(!window.massionDesktop?.getMenuBarItem||settingsMenuBarReading||settingsMenuBarBusy||!settingsMenuBarNeedsRead)return;
+ settingsMenuBarReading=true;renderSettingsMenuBar();
  try{
   const value=await window.massionDesktop.getMenuBarItem();
-  if(typeof value!=='boolean')return;
-  settingsMenuBarItem=value;
- }catch{}finally{settingsMenuBarReading=false;if(settingsShown==='general')renderSettings();}
+  if(typeof value==='boolean'){settingsMenuBarItem=value;settingsMenuBarNeedsRead=false;}
+ }catch{}finally{
+  if(settingsMenuBarNeedsRead)settingsMenuBarError=false;
+  settingsMenuBarReading=false;renderSettingsMenuBar();
+ }
 }
 async function settingsMenuBarSave(){
  if(!window.massionDesktop?.saveMenuBarItem||settingsMenuBarBusy||settingsMenuBarReading||typeof settingsMenuBarItem!=='boolean')return;
- settingsMenuBarBusy=true;settingsMenuBarError=false;renderSettings();
+ if(settingsMenuBarNeedsRead)return settingsMenuBarLoad();
+ settingsMenuBarBusy=true;settingsMenuBarError=false;renderSettingsMenuBar();
  try{settingsMenuBarItem=await window.massionDesktop.saveMenuBarItem(!settingsMenuBarItem);}
- catch{settingsMenuBarError=true;}
+ catch{settingsMenuBarError=true;settingsMenuBarNeedsRead=true;}
  finally{
   settingsMenuBarBusy=false;
-  if(settingsMenuBarError)void settingsMenuBarLoad(true);
-  if(settingsShown==='general')renderSettings();
+  if(settingsMenuBarNeedsRead)void settingsMenuBarLoad();
+  else renderSettingsMenuBar();
  }
+}
+function renderSettingsMenuBar(){
+ if(settingsShown!=='general'||$('page-settings').hidden)return;
+ const version=$('settings-desktop-version');if(!version)return;
+ const toggle=$('settings-menu-bar-item'),prior=toggle?.parentElement,row=settingsMenuBarRow();
+ const restoreFocus=toggle&&document.activeElement===toggle;
+ if(row)version.parentElement.insertBefore(row,prior||version);
+ prior?.remove();
+ if(restoreFocus)$('settings-menu-bar-item')?.focus();
 }
 function settingsRestartButton(id='settings-restart'){const button=chatButton(copy('settings.button.05'),settingsDesktopRestart);button.id=id;button.disabled=settingsDesktopBusy||!settingsDesktop||settingsDesktop.restartStatus!=='idle';return button;}
 async function settingsDesktopRestart(){
@@ -190,23 +202,25 @@ function settingsGeneralView(){
  for(const [value,label] of choices){const o=element('option',label);o.value=value;o.selected=settingsDesktop?value===(settingsDesktop.notifications?'on':'off'):true;notifications.append(o);}
  notifications.value=settingsDesktop?(settingsDesktop.notifications?'on':'off'):'';notifications.disabled=!settingsDesktop||settingsDesktopBusy||settingsDesktopUnknown||settingsDesktop.restartStatus!=='idle';notifications.addEventListener('change',()=>settingsDesktopSave(notifications.value==='on'));
  const notificationRow=settingsRow(copy('settings.combobox.02'),'',notifications);if(settingsDesktopSaving==='saveNotifications'){notificationRow.setAttribute('aria-busy','true');const status=element('span',copy('ui.reason-settings-pending'));status.setAttribute('role','status');notificationRow.children[0].append(status);}rows.push(notificationRow);
- if(typeof settingsMenuBarItem==='boolean'&&window.massionDesktop?.saveMenuBarItem){
-  const label=copy('ui.settings.menu-bar-item'),toggle=element('button',undefined,'switch');
-  toggle.id='settings-menu-bar-item';toggle.type='button';toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',label);toggle.setAttribute('aria-checked',String(settingsMenuBarItem));
-  if(settingsMenuBarBusy||settingsMenuBarReading)toggle.setAttribute('aria-disabled','true');
-  toggle.addEventListener('click',settingsMenuBarSave);
-  const row=settingsRow(label,'',toggle);
-  if(settingsMenuBarBusy)row.setAttribute('aria-busy','true');
-  if(settingsMenuBarError){
-   const status=element('span',copy('ui.settings.menu-bar-save-failed'));status.id='settings-menu-bar-error';status.setAttribute('role','status');
-   toggle.setAttribute('aria-describedby',status.id);row.children[0].append(status);
-  }
-  rows.push(row);
- }
- const version=settingsRow(copy('settings.heading.04'),'',element('span',settingsDesktop?.installedVersion||copy('ui.settings.unknown-value'),'set-side'));rows.push(version);
+ const menuBar=settingsMenuBarRow();if(menuBar)rows.push(menuBar);
+ const version=settingsRow(copy('settings.heading.04'),'',element('span',settingsDesktop?.installedVersion||copy('ui.settings.unknown-value'),'set-side'));version.id='settings-desktop-version';rows.push(version);
  if(settingsDesktop?.restartRequired){const status=element('span',copy('settings.status.01'),'set-side');status.setAttribute('role','status');version.append(status,settingsRestartButton());}
  if(settingsDesktopUnknown||settingsDesktop?.restartStatus==='unknown'){const status=element('span',copy('ui.panel.unknown'));status.setAttribute('role','status');rows.push(settingsRow('','',status));}
  return settingsCard('',rows).slice(1);
+}
+function settingsMenuBarRow(){
+ if(typeof settingsMenuBarItem!=='boolean'||!window.massionDesktop?.saveMenuBarItem)return null;
+ const label=copy('ui.settings.menu-bar-item'),toggle=element('button',undefined,'switch');
+ toggle.id='settings-menu-bar-item';toggle.type='button';toggle.setAttribute('role','switch');toggle.setAttribute('aria-label',label);toggle.setAttribute('aria-checked',String(settingsMenuBarItem));
+ if(settingsMenuBarBusy||settingsMenuBarReading)toggle.setAttribute('aria-disabled','true');
+ toggle.addEventListener('click',settingsMenuBarSave);
+ const row=settingsRow(label,'',toggle);
+ if(settingsMenuBarBusy)row.setAttribute('aria-busy','true');
+ if(settingsMenuBarError&&!settingsMenuBarReading){
+  const status=element('span',copy('ui.settings.menu-bar-save-failed'));status.id='settings-menu-bar-error';status.setAttribute('role','status');
+  toggle.setAttribute('aria-describedby',status.id);row.children[0].append(status);
+ }
+ return row;
 }
 function settingsUsageView(){
  const v=settingsUsage&&settingsUsage.feedId===(chatView||chatRep)?.feedId?settingsUsage:null,unknown=()=>element('span',copy('ui.settings.unknown-value'),'set-side'),amount=n=>Number.isSafeInteger(n)?copy('ui.budget.tokens',{count:n.toLocaleString('ko-KR')}):copy('ui.settings.unknown-value'),status=label=>{const bar=element('div',undefined,'set-usage-bar');bar.setAttribute('role','status');bar.setAttribute('aria-label',label);return bar;};

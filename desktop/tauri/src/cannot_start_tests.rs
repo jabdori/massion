@@ -35,20 +35,26 @@ impl Drop for TestDir {
 }
 
 pub(super) struct MockRelay {
-    _dir: TestDir,
+    _dir: Option<TestDir>,
     socket: PathBuf,
     listener: UnixListener,
 }
 
 impl MockRelay {
     pub(super) fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = TestDir::new("");
-        let socket = dir.path().join("d.sock");
+        let mut relay = Self::in_dir(dir.path());
+        relay._dir = Some(dir);
+        relay
+    }
+
+    pub(super) fn in_dir(directory: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let socket = directory.join("d.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         Self {
-            _dir: dir,
+            _dir: None,
             socket,
             listener,
         }
@@ -563,7 +569,7 @@ fn recovery_logs_one_result_per_attempt_to_daemon_log() {
     let (client, peer) = relay.connect_client();
     let (replacement, _replacement_peer) = relay.connect_client();
     let state = HostState::default();
-    let log = relay._dir.path().join("daemon.log");
+    let log = relay.socket.with_file_name("daemon.log");
     *state.daemon_log.lock().unwrap() = Some(log.clone());
     state.install_initial_client(client.clone(), Instant::now());
     let eof = observe_eof(&client);

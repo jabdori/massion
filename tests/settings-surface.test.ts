@@ -304,7 +304,11 @@ test('General keeps notifications usable while menu bar reading or saving is pen
  await settle();await app.node('me-settings').fire('click');await settle();
  assert.equal(byId(app,'settings-menu-bar-item'),undefined);
  assert.equal(byId(app,'settings-notifications')?.disabled,false,'notifications are usable before the menu read resolves');
+ const focusedNotifications=byId(app,'settings-notifications')!;
+ focusedNotifications.focus();
  initial.resolve(true);await settle();
+ assert.ok(byId(app,'settings-notifications')===focusedNotifications,'the late read keeps the notifications control mounted');
+ assert.strictEqual(runInContext('document.activeElement',app.context),focusedNotifications);
  const pending=byId(app,'settings-menu-bar-item')!.fire('click');
  await settle();
  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-disabled'),'true');
@@ -312,7 +316,11 @@ test('General keeps notifications usable while menu bar reading or saving is pen
  assert.equal(notifications.disabled,false);
  notifications.value='off';await notifications.fire('change');
  assert.equal(byId(app,'settings-notifications')!.value,'off');
+ const savedNotifications=byId(app,'settings-notifications')!;
+ savedNotifications.focus();
  save.resolve(false);await pending;
+ assert.ok(byId(app,'settings-notifications')===savedNotifications,'the late save keeps the notifications control mounted');
+ assert.strictEqual(runInContext('document.activeElement',app.context),savedNotifications);
  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false');
  assert.equal(byId(app,'settings-notifications')!.value,'off');
 });
@@ -332,6 +340,31 @@ test('a lost native save reply reconciles to the later tray value',async()=>{
  assert.equal(byId(app,'settings-notifications')!.disabled,false);
  late.resolve(false);await settle();
  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false','an authoritative reread synchronizes a lost reply');
+});
+
+test('a lost native save and reread keep the previous value silently and read again on reopen',async()=>{
+ const {app}=fixture();
+ let reads=0,saves=0;
+ Object.assign(runInContext('window',app.context),{massionDesktop:{
+  getSettings:async()=>({installedVersion:'0.9.0',notifications:true,restartRequired:false,restartStatus:'idle',update:'unknown'}),
+  getMenuBarItem:async()=>{if(++reads===2)throw Error('Read interrupted');return reads===1;},
+  saveMenuBarItem:async()=>{saves++;throw Error('Save answer lost');},
+ }});
+ await settle();await app.node('me-settings').fire('click');await settle();
+ const control=byId(app,'settings-menu-bar-item')!;control.focus();
+ await control.fire('click');await settle();
+ const restored=byId(app,'settings-menu-bar-item')!;
+ assert.equal(restored.attributes.get('aria-checked'),'true');
+ assert.equal(restored.attributes.has('aria-disabled'),false);
+ assert.strictEqual(runInContext('document.activeElement',app.context),restored);
+ assert.ok(!byId(app,'settings-menu-bar-error'),'the double failure leaves no error text');
+ assert.equal(restored.attributes.has('aria-describedby'),false);
+ assert.equal(reads,2);
+ await app.node('settings-nav-memory').fire('click');await settle();
+ await app.node('settings-nav-general').fire('click');await settle();
+ assert.equal(reads,3,'opening General retries the unconfirmed value');
+ assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),'false');
+ assert.equal(saves,1);
 });
 
 test('Group detail keeps numbered models and avatar-name-chevron member order with truthful running status',async()=>{

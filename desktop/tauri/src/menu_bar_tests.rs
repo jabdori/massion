@@ -94,50 +94,109 @@ fn activate(app: &NSApplication, item: &NSMenuItem) {
     });
 }
 
-fn assert_legacy_settings_available(app: &mut tauri::App, now: Clock) {
+fn assert_legacy_settings_available(app: &mut tauri::App, now: Clock, data_dir: &Path) {
     use std::io::{BufRead, BufReader};
-    let relay = cannot_start_tests::MockRelay::new();
+    let relay = cannot_start_tests::MockRelay::in_dir(data_dir);
     let (client, mut peer) = relay.connect_client();
+    let mut reader = BufReader::new(peer.try_clone().unwrap());
     let handle = app.handle().clone();
     *handle.state::<HostState>().client.lock().unwrap() = Some(client.clone());
-    let (send, reply) = mpsc::channel();
-    tauri::async_runtime::spawn(async move {
-        let _ = send.send(desktop_settings(handle).await);
-    });
-    let mut line = String::new();
-    BufReader::new(&mut peer).read_line(&mut line).unwrap();
-    let request: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(request["path"], "/desktop/settings");
-    let legacy = serde_json::json!({
+    let expected = serde_json::json!({
         "installedVersion": "0.9.0", "notifications": false,
-        "restartRequired": false, "restartStatus": "idle", "update": "unknown",
-        "showMenuBarItem": true
+        "restartRequired": false, "restartStatus": "idle", "update": "unknown"
     });
-    writeln!(
-        peer,
-        "{}",
-        serde_json::json!({
-            "id": request["id"], "status": 200, "body": legacy.to_string()
-        })
-    )
-    .unwrap();
-    let reply = until(
-        app,
-        now,
-        "relay settings must return while the preference path is blocked",
-        || reply.try_recv().ok(),
-    )
-    .unwrap();
-    let view: Value = serde_json::from_str(&reply).unwrap();
-    assert!(
-        view.get("showMenuBarItem").is_none(),
-        "an older screen must not render an incompatible switch"
-    );
-    let mut expected = legacy;
-    expected.as_object_mut().unwrap().remove("showMenuBarItem");
-    assert_eq!(view, expected);
+    let mut legacy = expected.clone();
+    legacy["showMenuBarItem"] = true.into();
+    for (method, path, body) in [
+        ("GET", "/desktop/settings", Value::Null),
+        ("POST", "/desktop/notifications", "false".into()),
+        ("POST", "/desktop/restart", Value::Null),
+    ] {
+        let (send, reply) = mpsc::channel();
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let response = match path {
+                "/desktop/settings" => desktop_settings(handle).await,
+                "/desktop/notifications" => desktop_save_notifications(handle, false).await,
+                "/desktop/restart" => desktop_restart(handle).await,
+                _ => unreachable!(),
+            };
+            send.send(response).unwrap();
+        });
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["method"], method);
+        assert_eq!(request["path"], path);
+        assert_eq!(request["body"], body);
+        writeln!(
+            peer,
+            "{}",
+            serde_json::json!({
+                "id": request["id"], "status": 200, "body": legacy.to_string()
+            })
+        )
+        .unwrap();
+        let reply = until(
+            app,
+            now,
+            "relay settings must return while the preference path is blocked",
+            || reply.try_recv().ok(),
+        )
+        .unwrap();
+        let view: Value = serde_json::from_str(&reply).unwrap();
+        assert!(
+            view.get("showMenuBarItem").is_none(),
+            "an older screen must not render an incompatible switch after {path}"
+        );
+        assert_eq!(view, expected);
+    }
     client.disconnect();
     *app.state::<HostState>().client.lock().unwrap() = None;
+}
+
+fn assert_registered_menu_bar_read(app: &mut tauri::App, now: Clock) {
+    use tauri::ipc::{CallbackFn, InvokeResponse};
+    use tauri::webview::InvokeRequest;
+
+    let webview = app.get_webview_window(WINDOW_LABEL).unwrap();
+    let url = until(
+        app,
+        now,
+        "the IPC fixture did not load the app origin",
+        || webview.url().ok().filter(|url| url.as_str() == APP_URL),
+    );
+    for (cmd, expected) in [
+        ("desktop_menu_bar_item", Ok(false)),
+        (
+            "desktop_menu_bar_item_unregistered",
+            Err(serde_json::json!(
+                "Command desktop_menu_bar_item_unregistered not found"
+            )),
+        ),
+    ] {
+        let (send, reply) = mpsc::channel();
+        webview.clone().on_message(
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: url.clone(),
+                body: Default::default(),
+                headers: Default::default(),
+                invoke_key: app.invoke_key().to_owned(),
+            },
+            Box::new(move |_, _, response, _, _| send.send(response).unwrap()),
+        );
+        let reply = until(app, now, "the menu bar IPC did not reply", || {
+            reply.try_recv().ok()
+        });
+        let actual = match reply {
+            InvokeResponse::Ok(body) => Ok(body.deserialize::<bool>().unwrap()),
+            InvokeResponse::Err(error) => Err(error.0),
+        };
+        assert_eq!(actual, expected, "IPC response for {cmd}");
+    }
 }
 
 // Tao uses the same selector for show and focus. Simulate visibility and
@@ -194,14 +253,24 @@ fn trace_window_calls() -> [Restore<'static>; 5] {
 
 pub(crate) fn run(now: Clock) {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--menu-scenario")) {
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--menu-scenario")) {
         let scenario = args.next().unwrap().into_string().unwrap();
-        run_scenario(&scenario, args.next().unwrap().into(), now);
+        let directory = PathBuf::from(args.next().unwrap());
+        run_scenario(&scenario, &directory, now);
+        std::fs::write(directory.join("assertions-complete"), b"ok").unwrap();
         return;
     }
-    for scenario in ["migration", "saved-off", "default"] {
-        // Every AppKit scenario can be stopped by a parent that owns its temporary files.
-        let directory = tempfile::tempdir().unwrap();
+    let native_only = mode.as_deref() == Some(std::ffi::OsStr::new("--native-only"));
+    for scenario in ["migration", "saved-off", "default", "ipc"] {
+        if native_only && scenario == "ipc" {
+            continue;
+        }
+        // The parent owns the fixture, with a short path for macOS Unix sockets.
+        let directory = tempfile::Builder::new()
+            .prefix("massion_menu_")
+            .tempdir_in("/tmp")
+            .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--menu-scenario", scenario])
             .arg(directory.path())
@@ -218,12 +287,34 @@ pub(crate) fn run(now: Clock) {
                 child.try_wait()
             });
         }
+        let identifier = directory.path().file_name().unwrap().to_str().unwrap();
+        let instance_socket = directory
+            .path()
+            .with_file_name(format!("{identifier}_si.sock"));
+        match std::fs::remove_file(instance_socket) {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("could not clean up the test single-instance socket: {error}"),
+        }
         status.unwrap_or_else(|error| panic!("{scenario} native scenario did not finish: {error}"));
         assert!(exit.unwrap().success(), "{scenario} native scenario failed");
+        assert_eq!(
+            std::fs::read(directory.path().join("assertions-complete"))
+                .ok()
+                .as_deref(),
+            Some(b"ok".as_slice()),
+            "{scenario} native scenario exited before completing its assertions"
+        );
+        if scenario == "default" {
+            assert!(
+                directory.path().join("d.sock").exists(),
+                "the parent owns the relay socket"
+            );
+        }
     }
 }
 
-fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
+fn run_scenario(scenario: &str, data_dir: &Path, now: Clock) {
     let mtm = MainThreadMarker::new().unwrap();
     let preference = data_dir.join("menu-bar-item.json");
     let notifications = data_dir.join("notifications.json");
@@ -233,15 +324,19 @@ fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
         _ => br#"{"notifications":false}"#,
     };
     std::fs::write(&notifications, legacy).unwrap();
-    if scenario == "saved-off" {
+    if matches!(scenario, "saved-off" | "ipc") {
         std::fs::write(&preference, b"false\n").unwrap();
     }
     let (drain, draining) = mpsc::channel();
     let (dispatched, dispatch_state) = mpsc::channel();
     let (resume_lookup, pause_lookup) = mpsc::channel();
     let fail_commit = Arc::new(AtomicBool::new(false));
+    let ipc = scenario == "ipc";
+    let mut context = mock_context(noop_assets());
+    context.config_mut().identifier = data_dir.file_name().unwrap().to_str().unwrap().to_owned();
+    let lookup_dir = data_dir.to_owned();
     let mut app = build_desktop(
-        mock_context(noop_assets()),
+        context,
         HostState {
             menu_test: Some(Effects {
                 draining: drain,
@@ -249,10 +344,20 @@ fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
             }),
             ..HostState::default()
         },
-        |app| {
-            tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
+        move |app| {
+            if ipc {
+                tauri::WebviewWindowBuilder::new(
+                    app,
+                    WINDOW_LABEL,
+                    tauri::WebviewUrl::External(APP_URL.parse().unwrap()),
+                )
                 .visible(false)
                 .build()?;
+            } else {
+                tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
+                    .visible(false)
+                    .build()?;
+            }
             Ok(())
         },
         move |_| {
@@ -260,10 +365,11 @@ fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
                 MainThreadMarker::new().is_none(),
                 "the preference path is resolved off the main thread"
             );
+            let deadline = now() + Duration::from_secs(15);
             pause_lookup
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(deadline.saturating_duration_since(now()))
                 .expect("the harness resumes path lookup");
-            Ok(data_dir)
+            Ok(lookup_dir)
         },
     )
     .unwrap();
@@ -277,9 +383,13 @@ fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
     #[allow(deprecated)]
     app.run_iteration(|_, _| {});
     if scenario == "default" {
-        assert_legacy_settings_available(&mut app, now);
+        assert_legacy_settings_available(&mut app, now, data_dir);
     }
     let _ = resume_lookup.send(());
+    if ipc {
+        assert_registered_menu_bar_read(&mut app, now);
+        return;
+    }
     let handle = app.handle().clone();
     let startup = command(&mut app, now, {
         let handle = handle.clone();
@@ -418,6 +528,16 @@ fn run_scenario(scenario: &str, data_dir: PathBuf, now: Clock) {
         "a rejected enable keeps the stored off value"
     );
     fail_commit.store(false, Ordering::SeqCst);
+
+    std::fs::remove_file(&preference).unwrap();
+    std::fs::create_dir(&preference).unwrap();
+    assert!(
+        save(&mut app, true).is_err(),
+        "a real persist failure is returned"
+    );
+    assert!(!present(), "a real persist failure rolls back the tray");
+    assert!(preference.is_dir());
+    std::fs::remove_dir(&preference).unwrap();
 
     assert!(save(&mut app, true).unwrap());
     assert!(

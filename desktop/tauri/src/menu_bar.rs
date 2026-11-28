@@ -72,27 +72,22 @@ fn initial_preference(path: &Path) -> io::Result<bool> {
     if let Some(value) = read_settings(path)? {
         return Ok(value);
     }
-    let Some(legacy) = read_settings::<serde_json::Map<String, serde_json::Value>>(
+    let legacy = match read_settings::<serde_json::Map<String, serde_json::Value>>(
         &path.with_file_name("notifications.json"),
-    )?
-    else {
+    ) {
+        Ok(legacy) => legacy,
+        Err(error) => {
+            eprintln!("Could not read the menu bar setting: {error}");
+            None
+        }
+    };
+    let Some(value) = legacy.and_then(|settings| {
+        settings
+            .get("showMenuBarItem")
+            .and_then(serde_json::Value::as_bool)
+    }) else {
         return Ok(true);
     };
-    if !legacy
-        .get("notifications")
-        .is_some_and(serde_json::Value::is_boolean)
-        || legacy
-            .keys()
-            .any(|key| key != "notifications" && key != "showMenuBarItem")
-    {
-        return Err(io::Error::other("Invalid legacy notification settings"));
-    }
-    let Some(value) = legacy.get("showMenuBarItem") else {
-        return Ok(true);
-    };
-    let value = value
-        .as_bool()
-        .ok_or_else(|| io::Error::other("Invalid legacy menu bar setting"))?;
     match stage(path, value).and_then(|file| {
         file.persist_noclobber(path)
             .map(drop)
@@ -295,6 +290,29 @@ fn install(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_notification_damage_does_not_set_the_menu_bar_preference() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE_NAME);
+        let notifications = directory.path().join("notifications.json");
+        for bytes in [
+            br#"{"notifications":"bad"}"#.as_slice(),
+            b"{",
+            br#"{"notifications":true,"showMenuBarItem":"false"}"#,
+        ] {
+            std::fs::write(&notifications, bytes).unwrap();
+            assert!(initial_preference(&path).expect("legacy damage defaults to on"));
+            assert!(!path.exists(), "the default is not a stored choice");
+        }
+        std::fs::write(
+            &notifications,
+            br#"{"notifications":"bad","showMenuBarItem":false}"#,
+        )
+        .unwrap();
+        assert!(!initial_preference(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"false\n");
+    }
 
     #[test]
     fn preference_defaults_when_missing_and_accepts_only_a_bounded_boolean_file() {

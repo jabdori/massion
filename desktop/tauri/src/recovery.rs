@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn an_unreaped_child_times_out_without_another_probe() {
         let mut probes = 0;
-        let deadline = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(60);
         let error = wait_for_child_until(deadline, || deadline, || {
             probes += 1;
             if probes == 1 {
