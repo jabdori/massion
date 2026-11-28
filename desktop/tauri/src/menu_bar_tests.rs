@@ -257,12 +257,13 @@ pub(crate) fn run(now: Clock) {
     if mode.as_deref() == Some(std::ffi::OsStr::new("--menu-scenario")) {
         let scenario = args.next().unwrap().into_string().unwrap();
         let directory = PathBuf::from(args.next().unwrap());
-        run_scenario(&scenario, &directory, now);
+        let identifier = args.next().unwrap().into_string().unwrap();
+        run_scenario(&scenario, &directory, &identifier, now);
         std::fs::write(directory.join("assertions-complete"), b"ok").unwrap();
         return;
     }
     let native_only = mode.as_deref() == Some(std::ffi::OsStr::new("--native-only"));
-    for scenario in ["migration", "saved-off", "default", "ipc"] {
+    for scenario in ["migration", "legacy-io", "saved-off", "default", "ipc"] {
         if native_only && scenario == "ipc" {
             continue;
         }
@@ -271,9 +272,11 @@ pub(crate) fn run(now: Clock) {
             .prefix("massion_menu_")
             .tempdir_in("/tmp")
             .unwrap();
+        let identifier = directory.path().file_name().unwrap().to_str().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--menu-scenario", scenario])
             .arg(directory.path())
+            .arg(identifier)
             .spawn()
             .unwrap();
         let mut exit = None;
@@ -287,7 +290,6 @@ pub(crate) fn run(now: Clock) {
                 child.try_wait()
             });
         }
-        let identifier = directory.path().file_name().unwrap().to_str().unwrap();
         let instance_socket = directory
             .path()
             .with_file_name(format!("{identifier}_si.sock"));
@@ -314,16 +316,21 @@ pub(crate) fn run(now: Clock) {
     }
 }
 
-fn run_scenario(scenario: &str, data_dir: &Path, now: Clock) {
+fn run_scenario(scenario: &str, data_dir: &Path, identifier: &str, now: Clock) {
     let mtm = MainThreadMarker::new().unwrap();
     let preference = data_dir.join("menu-bar-item.json");
     let notifications = data_dir.join("notifications.json");
     let legacy: &[u8] = match scenario {
-        "migration" => br#"{"notifications":true,"showMenuBarItem":false}"#,
+        "migration" | "legacy-io" => br#"{"notifications":true,"showMenuBarItem":false}"#,
         "saved-off" => br#"{"notifications":true,"showMenuBarItem":true}"#,
         _ => br#"{"notifications":false}"#,
     };
     std::fs::write(&notifications, legacy).unwrap();
+    let unreadable_legacy = data_dir.join("unreadable-legacy.json");
+    if scenario == "legacy-io" {
+        std::fs::rename(&notifications, &unreadable_legacy).unwrap();
+        std::os::unix::fs::symlink(&unreadable_legacy, &notifications).unwrap();
+    }
     if matches!(scenario, "saved-off" | "ipc") {
         std::fs::write(&preference, b"false\n").unwrap();
     }
@@ -333,7 +340,12 @@ fn run_scenario(scenario: &str, data_dir: &Path, now: Clock) {
     let fail_commit = Arc::new(AtomicBool::new(false));
     let ipc = scenario == "ipc";
     let mut context = mock_context(noop_assets());
-    context.config_mut().identifier = data_dir.file_name().unwrap().to_str().unwrap().to_owned();
+    context.config_mut().identifier = identifier.to_owned();
+    assert_eq!(
+        context.config().identifier,
+        identifier,
+        "the builder uses the parent's unique identifier"
+    );
     let lookup_dir = data_dir.to_owned();
     let mut app = build_desktop(
         context,
@@ -365,9 +377,9 @@ fn run_scenario(scenario: &str, data_dir: &Path, now: Clock) {
                 MainThreadMarker::new().is_none(),
                 "the preference path is resolved off the main thread"
             );
-            let deadline = now() + Duration::from_secs(15);
+            // The parent stops the child if the lookup gate never opens.
             pause_lookup
-                .recv_timeout(deadline.saturating_duration_since(now()))
+                .recv()
                 .expect("the harness resumes path lookup");
             Ok(lookup_dir)
         },
@@ -391,12 +403,25 @@ fn run_scenario(scenario: &str, data_dir: &Path, now: Clock) {
         return;
     }
     let handle = app.handle().clone();
-    let startup = command(&mut app, now, {
+    let read = |app: &mut tauri::App| {
         let handle = handle.clone();
-        async move { desktop_menu_bar_item(handle).await }
-    })
-    .expect("desktop startup starts the native settings owner");
+        command(app, now, async move { desktop_menu_bar_item(handle).await })
+    };
     let present = || handle.tray_by_id(menu_bar::TRAY_ID).is_some();
+    if scenario == "legacy-io" {
+        assert!(
+            read(&mut app).is_err(),
+            "an inaccessible legacy file leaves the menu value unknown"
+        );
+        assert!(
+            !present(),
+            "a legacy read error does not install the default tray"
+        );
+        assert!(!preference.exists());
+        std::fs::remove_file(&notifications).unwrap();
+        std::fs::rename(&unreadable_legacy, &notifications).unwrap();
+    }
+    let startup = read(&mut app).expect("desktop startup starts the native settings owner");
     if scenario != "default" {
         assert!(!startup, "{scenario} must use the saved off value");
         assert!(!present(), "a disabled startup does not build the item");

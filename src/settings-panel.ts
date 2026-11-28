@@ -165,9 +165,13 @@ async function settingsMenuBarLoad(){
 }
 async function settingsMenuBarSave(){
  if(!window.massionDesktop?.saveMenuBarItem||settingsMenuBarBusy||settingsMenuBarReading||typeof settingsMenuBarItem!=='boolean')return;
- if(settingsMenuBarNeedsRead)return settingsMenuBarLoad();
+ const target=!settingsMenuBarItem;
+ if(settingsMenuBarNeedsRead){
+  await settingsMenuBarLoad();
+  if(settingsMenuBarNeedsRead||settingsMenuBarBusy||settingsMenuBarReading||settingsMenuBarItem===target)return;
+ }
  settingsMenuBarBusy=true;settingsMenuBarError=false;renderSettingsMenuBar();
- try{settingsMenuBarItem=await window.massionDesktop.saveMenuBarItem(!settingsMenuBarItem);}
+ try{settingsMenuBarItem=await window.massionDesktop.saveMenuBarItem(target);}
  catch{settingsMenuBarError=true;settingsMenuBarNeedsRead=true;}
  finally{
   settingsMenuBarBusy=false;

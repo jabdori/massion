@@ -43,7 +43,8 @@ fn menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     Menu::with_items(app, &[&open, &separator, &quit])
 }
 
-fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+// The outer result reports access failures. Only successfully accessed content may be invalid.
+fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<io::Result<T>>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -55,32 +56,31 @@ fn read_settings<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Opti
     };
     const MAX_BYTES: u64 = 4096;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES {
+    if !metadata.is_file() {
         return Err(io::Error::other("Invalid desktop settings file"));
+    }
+    let invalid = || Ok(Some(Err(io::Error::other("Invalid desktop settings file"))));
+    if metadata.len() > MAX_BYTES {
+        return invalid();
     }
     let mut contents = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut contents)?;
     if contents.len() as u64 > MAX_BYTES {
-        return Err(io::Error::other("Invalid desktop settings file"));
+        return invalid();
     }
-    serde_json::from_slice(&contents)
-        .map(Some)
-        .map_err(io::Error::other)
+    Ok(Some(
+        serde_json::from_slice(&contents).map_err(io::Error::other),
+    ))
 }
 
 fn initial_preference(path: &Path) -> io::Result<bool> {
-    if let Some(value) = read_settings(path)? {
+    if let Some(value) = read_settings(path)?.transpose()? {
         return Ok(value);
     }
-    let legacy = match read_settings::<serde_json::Map<String, serde_json::Value>>(
+    let legacy = read_settings::<serde_json::Map<String, serde_json::Value>>(
         &path.with_file_name("notifications.json"),
-    ) {
-        Ok(legacy) => legacy,
-        Err(error) => {
-            eprintln!("Could not read the menu bar setting: {error}");
-            None
-        }
-    };
+    )?
+    .and_then(Result::ok);
     let Some(value) = legacy.and_then(|settings| {
         settings
             .get("showMenuBarItem")
@@ -94,9 +94,9 @@ fn initial_preference(path: &Path) -> io::Result<bool> {
             .map_err(|error| error.error)
     }) {
         Ok(()) => Ok(value),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            read_settings(path)?.ok_or_else(|| io::Error::other("The menu bar setting disappeared"))
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_settings(path)?
+            .transpose()?
+            .ok_or_else(|| io::Error::other("The menu bar setting disappeared")),
         Err(error) => {
             eprintln!("Could not migrate the menu bar setting: {error}");
             Ok(value)
@@ -109,7 +109,8 @@ type Reply = Result<bool, String>;
 pub(super) struct Settings(Sender<Request>);
 
 struct Request {
-    change: Option<(AppHandle, bool)>,
+    app: AppHandle,
+    change: Option<bool>,
     reply: Sender<Reply>,
 }
 
@@ -122,37 +123,44 @@ pub(super) fn start(
     let app = app.clone();
     spawn(async move {
         let handle = app.clone();
-        let state = disk(move || {
-            let path = data_dir(&handle).map_err(io::Error::other)?.join(FILE_NAME);
-            let preference = initial_preference(&path).map_err(|error| error.to_string());
-            Ok((path, preference))
-        })
-        .await;
-        let mut visible = false;
-        match &state {
-            Ok((_, Ok(true))) => match apply(&app, true).await {
-                Ok(()) => visible = true,
-                Err(error) => eprintln!("Could not install the menu bar item: {error}"),
-            },
-            Ok((_, Ok(false))) => (),
-            Ok((_, Err(error))) | Err(error) => {
-                eprintln!("Could not read the menu bar setting: {error}")
-            }
+        let path =
+            disk(move || Ok(data_dir(&handle).map_err(io::Error::other)?.join(FILE_NAME))).await;
+        let mut visible = match &path {
+            Ok(path) => restore(&app, path.clone()).await,
+            Err(error) => Err(error.clone()),
+        };
+        if let Err(error) = &visible {
+            eprintln!("Could not read the menu bar setting: {error}");
         }
         drop(app);
 
         // Only this task orders disk commits and tray effects. No lock spans an AppKit call.
-        while let Some(Request { change, reply }) = requests.recv().await {
-            let result = match (change, &state) {
-                (None, _) => Ok(visible),
-                (Some((app, value)), Ok((path, _))) => {
-                    save(&app, path.clone(), &mut visible, value).await
+        while let Some(Request { app, change, reply }) = requests.recv().await {
+            if visible.is_err() {
+                if let Ok(path) = &path {
+                    visible = restore(&app, path.clone()).await;
                 }
-                (Some(_), Err(error)) => Err(error.clone()),
+            }
+            let result = match (&mut visible, &path, change) {
+                (Ok(visible), Ok(path), Some(value)) => {
+                    save(&app, path.clone(), visible, value).await
+                }
+                _ => visible.clone(),
             };
             let _ = reply.try_send(result);
         }
     });
+}
+
+async fn restore(app: &AppHandle, path: PathBuf) -> Reply {
+    let enabled = disk(move || initial_preference(&path)).await?;
+    if enabled {
+        if let Err(error) = apply(app, true).await {
+            eprintln!("Could not install the menu bar item: {error}");
+            return Ok(false);
+        }
+    }
+    Ok(enabled)
 }
 
 pub(super) async fn state(app: &AppHandle, change: Option<bool>) -> Reply {
@@ -163,7 +171,8 @@ pub(super) async fn state(app: &AppHandle, change: Option<bool>) -> Reply {
     settings
         .0
         .try_send(Request {
-            change: change.map(|value| (app.clone(), value)),
+            app: app.clone(),
+            change,
             reply,
         })
         .map_err(|_| "The menu bar item is busy or unavailable")?;

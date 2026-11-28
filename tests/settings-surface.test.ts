@@ -367,6 +367,37 @@ test('a lost native save and reread keep the previous value silently and read ag
  assert.equal(saves,1);
 });
 
+for(const [name,hostValue,expectedSaves,checked] of [
+ ['applies the selected off value',true,[false,false],'false'],
+ ['avoids saving an already-applied choice',false,[false],'false'],
+ ['keeps the old value when the host is still unreadable',null,[false],'true'],
+] as const){
+ test('a click after a lost save and reread '+name,async()=>{
+  const {app}=fixture(),reread=Promise.withResolvers<boolean>(),saves:boolean[]=[];
+  let reads=0;
+  Object.assign(runInContext('window',app.context),{massionDesktop:{
+   getSettings:async()=>({installedVersion:'0.9.0',notifications:true,restartRequired:false,restartStatus:'idle',update:'unknown'}),
+   getMenuBarItem:async()=>{
+    if(++reads===1)return true;
+    if(reads===2)throw Error('Read interrupted');
+    return reread.promise;
+   },
+   saveMenuBarItem:async(value:boolean)=>{saves.push(value);if(saves.length===1)throw Error('Save answer lost');return value;},
+  }});
+  await settle();await app.node('me-settings').fire('click');await settle();
+  await byId(app,'settings-menu-bar-item')!.fire('click');await settle();
+  const retry=byId(app,'settings-menu-bar-item')!;retry.focus();
+  assert.equal(retry.attributes.get('aria-checked'),'true');
+  const click=retry.fire('click');await settle();
+  assert.deepEqual(saves,[false],'the retry waits for the host read');
+  if(hostValue===null)reread.reject(new Error('Read still interrupted'));else reread.resolve(hostValue);
+  await click;await settle();
+  assert.deepEqual(saves,expectedSaves,name);
+  assert.equal(byId(app,'settings-menu-bar-item')!.attributes.get('aria-checked'),checked);
+  assert.strictEqual(runInContext('document.activeElement',app.context),byId(app,'settings-menu-bar-item'));
+ });
+}
+
 test('Group detail keeps numbered models and avatar-name-chevron member order with truthful running status',async()=>{
  const {app,state}=groupFixture();await settle();await open(app,'connections');await byId(app,'settings-group-research')!.fire('click');
  const body=app.node('settings-groups'),back=button(body,'‹ '+copy('conversation.button.12'));assert.ok(back);
