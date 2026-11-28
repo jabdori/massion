@@ -103,7 +103,7 @@ async function harness(t:any,overrides:Partial<ClientServiceOptions>&{core?:Fake
   buffer=Buffer.concat([buffer,chunk]);let index;
   while((index=buffer.indexOf(0x0a))>=0){const line=buffer.subarray(0,index).toString('utf8');buffer=buffer.subarray(index+1);if(line)lines.push(line);}
  });
- return {service,client,lines,core,calls,settingsFile:join(root,'notifications.json'),async expect(match:(value:any)=>boolean,timeoutMs=4000){
+ return {service,client,lines,core,calls,relay:pair?.[1],settingsFile:join(root,'notifications.json'),async expect(match:(value:any)=>boolean,timeoutMs=4000){
   const deadline=Date.now()+timeoutMs;
   while(Date.now()<deadline){
    for(const line of lines){const value=JSON.parse(line);if(match(value))return value;}
@@ -295,16 +295,25 @@ test('a multibyte response past the four MiB byte bound is refused, not sent',as
 });
 
 test('a multibyte character split at every byte boundary survives decoding',async t=>{
- const {client,expect}=await harness(t,{pipe:true});
+ const {client,expect,relay}=await harness(t,{pipe:true});
+ // The relay registered its 'data' listener first, so a chunk reaches the
+ // relay before this record of it.
+ const chunks:Buffer[]=[];relay!.on('data',(chunk:Buffer)=>chunks.push(chunk));
  for(let boundary=1;boundary<200;boundary++){
   const id='split-'+boundary;
   const payload=Buffer.from(JSON.stringify({id,method:'POST',path:'/protocol/request',body:JSON.stringify({kind:'query',path:'/assistant/works',tag:'가'})}));
+  const before=chunks.length;
+  // The rest is written only after the relay has read the first part, so the
+  // relay sees two chunks for certain; the bound only ends the wait.
+  const readFirst=once(relay!,'data',{signal:AbortSignal.timeout(4000)});
   client.write(payload.subarray(0,boundary));
-  await new Promise(resolve=>setImmediate(resolve));
+  await readFirst.catch((error:Error)=>{throw new Error('the relay did not read the first part before byte '+boundary+': '+error.message);});
   client.write(Buffer.concat([payload.subarray(boundary),Buffer.from('\n')]));
   const reply=await expect(value=>value.id===id);
-  assert.match(reply.body,/"tag":"가"/,'split at byte '+boundary+' corrupted the line');
-  assert.doesNotMatch(reply.body,/\uFFFD/,'no replacement characters may appear');
+  const arrived='split at byte '+boundary+'; the reply that arrived was '+JSON.stringify(reply);
+  assert.equal(chunks.length-before,2,'the relay read the line at byte '+boundary+' in '+(chunks.length-before)+' chunk(s)');
+  assert.match(reply.body,/"tag":"가"/,arrived);
+  assert.doesNotMatch(reply.body,/\uFFFD/,arrived);
  }
 });
 
