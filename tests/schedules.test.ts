@@ -9,7 +9,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tempRoot} from './support/temp-root.ts';
 import {join} from 'node:path';
 import {createHostConnections,parseHostManifest} from '../src/host-connections.ts';
-import {CommitOutcomeUnknownError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
+import {CommitOutcomeUnknownError,FeedAdmissionError,InMemoryHostSettings,InMemoryStore} from '../src/storage.ts';
 import type {Store} from '../src/storage.ts';
 import {ProductService} from '../src/product.ts';
 import {Application} from '../src/application.ts';
@@ -24,8 +24,11 @@ import type {SchedulesCommand,SchedulesState} from '../src/schedules.ts';
 import {copy} from '../src/ui-copy.ts';
 import {createClientService} from '../desktop/client-relay.ts';
 import {authenticatedFetch} from '../desktop/auth.ts';
-import {ConfiguredTextRuntime} from '../src/configured-runtime.ts';
+import {ConfiguredTextRuntime,RunAdmissionUnknownError} from '../src/configured-runtime.ts';
 import type {RuntimeResult,WorkRuntime} from '../src/configured-runtime.ts';
+import {SelectableTextRuntime} from '../src/selectable-runtime.ts';
+import {ConnectionCatalog} from '../src/provider-profiles.ts';
+import {chatProfileFactory} from '../src/chat-profile-factory.ts';
 import {fixtureOptions} from './support/steering-resume-fixture.ts';
 import {memberProcedures} from '../src/internal-teams.ts';
 import {growthStore} from './support/growth-fixture.ts';
@@ -235,6 +238,102 @@ test('only the host origin can ask the relay for the work count',{timeout:10000}
  assert.deepEqual(await withoutOrigin.json(),{});
  assert.equal(await host.count(),0);
  assert.equal(countCalls.length,2);
+});
+
+for(const first of ['stale','current'] as const)test(`configured Work admits the current revision with the ${first} request first`,{timeout:10000},async t=>{
+ const firstRead=holdStage(t),execution=holdStage(t),f=await setup(t);
+ const workId='same-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ const load=f.store.load.bind(f.store);let firstRuntimeRead=true;
+ const store=new Proxy(f.store,{get(target,key){
+  if(key==='load')return async(id:string)=>{const snapshot=await load(id);if(id==='intake'&&firstRuntimeRead){firstRuntimeRead=false;await firstRead.wait();}return snapshot;};
+  const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+ }});
+ const calls:Parameters<typeof fixtureOptions>[1]=[],options=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.work)await execution.wait();});
+ const runtime=new ConfiguredTextRuntime(store,{...options,authorization:{...options.authorization!,scope:'local'}}),host=await workHost(t,f,{runtime});
+ const run=(revision:'stale'|'current')=>{
+  const request=host.request('/missions/intake/run',{commandId:revision,expectedRevision:work.revision-Number(revision==='stale'),workId});
+  void request.catch(()=>{});return request;
+ };
+ const firstRun=run(first);let secondRun:ReturnType<typeof run>|undefined;
+ const assertConflict=async(request:ReturnType<typeof run>)=>{const reply=await request;assert.equal(reply.status,409);assert.deepEqual(reply.body.diagnostics.map((d:{code:string})=>d.code),['revision_conflict']);};
+ try{
+  await Promise.race([firstRead.entered,firstRun.then(()=>assert.fail('First request did not reach configured validation'))]);
+  assert.equal(await host.count(),1);
+  secondRun=run(first==='stale'?'current':'stale');
+  const current=first==='current'?firstRun:secondRun,stale=first==='stale'?firstRun:secondRun;
+  if(first==='current'){await assertConflict(stale);firstRead.open();}
+  await Promise.race([execution.entered,current.then(reply=>assert.fail('Current request ended before execution: '+JSON.stringify(reply.body.diagnostics)))]);
+  if(first==='stale'){firstRead.open();await assertConflict(stale);}
+  assert.equal(await host.count(),1,'the current request still owns the slot');
+  execution.open();assert.equal((await current).body.status,'settled');
+  assert.equal(await host.count(),0);
+ }finally{firstRead.open();execution.open();await Promise.allSettled([firstRun,secondRun]);}
+});
+
+for(const kind of ['configured','selectable'] as const)test(`a throwing admission callback clears the ${kind} Work slot`,{timeout:10000},async t=>{
+ const execution=holdStage(t),f=await setup(t,undefined,execution.wait),calls:Parameters<typeof fixtureOptions>[1]=[];
+ const options=fixtureOptions(f.artifacts,calls,async(_request,prompt)=>{if(prompt.work)await execution.wait();});
+ const catalog=new ConnectionCatalog(['executor','verifier'].map(model=>({id:model,label:model,backend:'model-provider',providerKind:'compatible',protocol:'openai-chat-completions/v1',model,endpoint:manifest.connections[0]!.baseUrl+'chat/completions',revision:'1',enabled:true,auth:{method:'none'},capabilities:['text-output'],usage:{inputTokens:'reported',outputTokens:'reported',cost:'unknown'},limits:{maxInputBytes:32768,maxOutputTokens:64,maxResponseBytes:32768,timeoutMs:4000}})),[chatProfileFactory({mode:'local-http-mock',transport:f.transport})]);
+ const permissions=catalog.list().map(p=>({profileId:p.id,configHash:p.configHash}));
+ const runtime=kind==='configured'?new ConfiguredTextRuntime(f.store,{...options,authorization:{...options.authorization!,scope:'local'}}):new SelectableTextRuntime(f.store,catalog,[{id:'grant',scope:'local',mode:'mock-http',executor:permissions,verifier:permissions,maxOutputTokensPerCall:4}],f.artifacts);
+ const choice=kind==='selectable'?{executorProfileId:'executor',verifierProfileId:'verifier',authorizationId:'grant',outputTokenCap:4}:undefined;
+ const host=await workHost(t,f,{runtime}),product=new ProductService(f.store,undefined,runtime),workId='callback-work';
+ const work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ const failure=new Error('Injected admission callback failure');
+ await assert.rejects(product.run('intake',workId,'throwing-callback',work.revision,choice,undefined,undefined,()=>{
+  assert.equal(runtime.activeWorkKey(),'intake\0'+workId);throw failure;
+ }),failure);
+ assert.equal(await host.count(),0);
+ assert.equal(calls.length+f.calls(),0);
+ const next=product.run('intake',workId,'after-callback',work.revision,choice);void next.catch(()=>{});
+ try{
+  await Promise.race([execution.entered,next.then(result=>assert.fail('Next run ended before execution: '+result.reason))]);
+  assert.equal(await host.count(),1);
+ }finally{execution.open();await Promise.allSettled([next]);}
+ assert.equal((await next).status,'settled');
+ assert.equal(await host.count(),0);
+});
+
+for(const first of ['fixture','Work'] as const)test(`the fixture and new Work run together with ${first} first`,{timeout:10000},async t=>{
+ const fixture=holdStage(t),execution=holdStage(t),f=await setup(t,undefined,execution.wait),commit=f.store.commit.bind(f.store);
+ const workId='fixture-parallel-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:8});
+ const stopFixture='Stop fixture at its first write';
+ t.mock.method(f.store,'commit',async(input:Parameters<typeof commit>[0])=>{
+  if(input.id.startsWith('growth-')){await fixture.wait();throw new DomainError(stopFixture);}
+  return commit(input);
+ });
+ const host=await workHost(t,f);
+ const starts={fixture:()=>host.request('/fixture-run',{}),Work:()=>host.request('/missions/intake/run',{commandId:'run-'+workId,expectedRevision:work.revision,workId})};
+ const holds={fixture,Work:execution},second=first==='fixture'?'Work':'fixture';
+ const firstRun=starts[first]();void firstRun.catch(()=>{});let secondRun:typeof firstRun|undefined;
+ try{
+  await Promise.race([holds[first].entered,firstRun.then(reply=>assert.fail(first+' ended before its hold: '+reply.status))]);
+  assert.equal(await host.count(),1);
+  const next=starts[second]();secondRun=next;void next.catch(()=>{});
+  await Promise.race([holds[second].entered,next.then(reply=>assert.fail(second+' ended before its hold: '+reply.status+' '+JSON.stringify(reply.body.diagnostics??reply.body.error)))]);
+  assert.equal(await host.count(),2);
+ }finally{fixture.open();execution.open();await Promise.allSettled([firstRun,secondRun]);}
+ const example=await (first==='fixture'?firstRun:secondRun),regular=await (first==='Work'?firstRun:secondRun);
+ assert.deepEqual([example?.status,example?.body.error],[400,stopFixture]);
+ assert.equal(regular?.body.status,'settled');
+ assert.equal(await host.count(),0);
+});
+
+test('a direct Work activation stays on the feed that reserved its budget',{timeout:10000},async t=>{
+ const f=await setup(t),other=new InMemoryStore<Mission>();
+ const workId='feed-work',work=await f.product.admit('intake',{commandId:'admit-'+workId,expectedRevision:1,workId,title:'Regular Work',budget:20});
+ for(const {aggregateId:id,commandId,expectedRevision,fingerprint,value,events,outbox} of f.store.inspect()){
+  assert.equal((await other.commit({id,commandId,expectedRevision,fingerprint,value,events,outbox})).status,'committed');
+ }
+ const commit=f.store.commit.bind(f.store),commandId='activation-feed';
+ t.mock.method(f.store,'commit',(input:Parameters<typeof commit>[0])=>input.commandId===commandId?other.commit(input):commit(input));
+ const calls:Parameters<typeof fixtureOptions>[1]=[],options=fixtureOptions(f.artifacts,calls);
+ const runtime=new ConfiguredTextRuntime(f.store,{...options,authorization:{...options.authorization!,scope:'local'}});
+ const result=runtime.run('intake',workId,commandId,work.revision);
+ await result.catch(()=>{});
+ assert.equal((await other.load('intake'))!.value.works[0]!.runtimeRun,undefined);
+ await assert.rejects(result,error=>error instanceof RunAdmissionUnknownError&&error.cause instanceof FeedAdmissionError);
+ assert.equal(calls.length,0);
 });
 
 test('startup resumes the saved Work while the built-in fixture is running',{timeout:10000},async t=>{

@@ -69,7 +69,17 @@ export class SelectableTextRuntime implements WorkRuntime {
  activeWorkKey(){return this.#active.keys().next().value;}
  beginDrain(){this.#draining=true;for(const runtime of this.#active.values())runtime?.beginDrain();}
  async drain(){this.beginDrain();const results=await Promise.allSettled([...this.#runs]);if(hasUnsettledRuns(results))throw new Error('Local Work admission did not settle during host drain');}
- run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>{const key=`${missionId}\0${workId}`,owned=!this.hasActiveAdmission(),busy=!owned&&!this.#active.has(key);if(owned){this.#active.set(key,undefined);currentRuntimeFence()?.onAdmission?.();}const task=this.runOwned(missionId,workId,runId,expectedRevision,choice,owned,busy,activationActorId);this.#runs.add(task);void task.finally(()=>{if(owned)this.#active.delete(key);this.#runs.delete(task);}).catch(()=>{});return task;}
+ run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>{
+  const key=`${missionId}\0${workId}`,owned=!this.hasActiveAdmission(),busy=!owned&&!this.#active.has(key);
+  if(owned)this.#active.set(key,undefined);
+  const task:Promise<RuntimeResult>=Promise.resolve().then(async()=>{
+   try{
+    if(owned)currentRuntimeFence()?.onAdmission?.();
+    return await this.runOwned(missionId,workId,runId,expectedRevision,choice,owned,busy,activationActorId);
+   }finally{if(owned)this.#active.delete(key);this.#runs.delete(task);}
+  });
+  this.#runs.add(task);return task;
+ }
  private async runOwned(missionId:string,workId:string,runId:string,expectedRevision:number,choice:ExecutionChoice|undefined,owned:boolean,busy:boolean,activationActorId?:string):Promise<RuntimeResult>{
   const snapshot=await this.#store.load(missionId);if(!snapshot)throw new Error('Unknown Mission');const work=snapshot.value.works.find(w=>w.id===workId);if(!work)throw new Error('Unknown Work');
   if(this.#draining)return {status:'blocked',snapshot,reason:'Local host is draining; no new run is admitted.'};let admission=this.admission(snapshot,workId,expectedRevision,choice,owned);if(!owned&&admission.ready)admission=busy?hostBusyPreflight(admission):{...admission,ready:false,diagnostics:[{code:'work_already_started',message:'At request admission this Work already had a local dispatch.'}]};if(!admission.ready)return rejectedRun(admission,snapshot);

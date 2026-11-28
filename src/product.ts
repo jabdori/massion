@@ -152,7 +152,7 @@ export class ProductService {
  /** `activationActorId` and `expectedDefault` are set only by the conversation host path; HTTP runs are the owner's. `expectedDefault` is the default choice an earlier check approved: a different one now refuses the run. */
  async run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string,expectedDefault?:ExecutionChoice,onAdmission?:()=>void){if(!this.runtime)throw new Error('No explicitly configured Work runtime');
   choice=structuredClone(choice);expectedDefault=structuredClone(expectedDefault);
-  const busyAtEntry=this.runtime.activeWorkKey()!==undefined;
+  const active=this.runtime.activeWorkKey(),busyAtEntry=active!==undefined&&active!==missionId+'\0'+workId;
   const [fence,snapshot]=await Promise.all([captureRuntimeFence(this.app.store,this.runtime),this.app.store.load(missionId)]);if(!snapshot)throw new DomainError('Unknown Mission');
   if(onAdmission)fence.onAdmission=onAdmission;
   const resolved=choice===undefined&&this.runtime.resolveDefault?await this.resolveFresh(snapshot.value,workId,fence):undefined;

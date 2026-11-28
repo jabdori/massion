@@ -33,6 +33,7 @@ import {Application} from './application.ts';
 import {hash,DomainError,workInputHash,pinnedOrganization,pinnedWorkSources,workProducers} from './domain.ts';
 import {familyCheck} from './model-family.ts';
 import type {Mission,Work,Command,Actor,ModelSelection,Artifact,RuntimeOwnership,RuntimeConnectionBindings,ProviderDispatchClaim} from './domain.ts';
+import {withAdmissionFeed} from './storage.ts';
 import type {Store,Snapshot,CommitResult} from './storage.ts';
 import type {ProviderAdapter,ProviderDescriptor,ProviderOutcome,ProviderRequest} from './providers.ts';
 import {TextArtifactStore} from './text-artifacts.ts';
@@ -165,8 +166,7 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  private draining=false;
  private writes:Promise<unknown>=Promise.resolve();
  private readonly shadows=new Map<string,{job:Promise<unknown>;controller:AbortController}>();
- private readonly runs=new Set<Promise<RuntimeResult>>();
- #activeWorkKey?:string;
+ private readonly runs=new Map<Promise<RuntimeResult>,string|undefined>();
  private readonly controllers=new Map<string,{runId:string;dispatchId:string;inputHash?:string;controller:AbortController;repairing?:boolean}>();
  constructor(store:Store<Mission>,options:ConfiguredRuntimeOptions){
   if(options.executor.identity===options.verifier.identity)throw new Error('Executor and verifier identities must be distinct');
@@ -206,8 +206,8 @@ export class ConfiguredTextRuntime implements WorkRuntime {
   const checked={...result,ready:result.diagnostics.length===0};return checked.ready&&this.busy(`${snapshot.value.id}\0${workId}`)?hostBusyPreflight(checked):checked;
  }
  hasActiveAdmission(){return this.activeWorkKey()!==undefined;}
- activeWorkKey(){return this.#activeWorkKey;}
- private busy(key:string){return this.#activeWorkKey!==undefined&&this.#activeWorkKey!==key;}
+ activeWorkKey(){for(const key of this.runs.values())if(key!==undefined)return key;return undefined;}
+ private busy(key:string){const active=this.activeWorkKey();return active!==undefined&&active!==key;}
  owns(missionId:string,workId:string,runId:string){return this.controllers.get(`${missionId}\0${workId}`)?.runId===runId;}
  interrupt(missionId:string,workId:string){this.controllers.get(`${missionId}\0${workId}`)?.controller.abort();}
  private async snapshot(missionId:string){const s=await this.app.store.load(missionId);if(!s)throw new DomainError('Unknown Mission');return s;}
@@ -357,9 +357,11 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  }
  run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId='local-owner'):Promise<RuntimeResult>{
   if(!['local-owner',ASSISTANT_ACTOR_ID].includes(activationActorId))return Promise.reject(new DomainError('Unknown activation actor','denied'));
-  const admitted=!this.hasActiveAdmission(),fence=currentRuntimeFence();
-  if(admitted){this.#activeWorkKey=missionId+'\0'+workId;fence?.onAdmission?.();}
-  return this.track(this.runOwned(missionId,workId,runId,expectedRevision,admitted,activationActorId,fence,choice),admitted);
+  const key=missionId+'\0'+workId,admitted=!this.busy(key),notifyAdmission=admitted&&!this.hasActiveAdmission(),fence=currentRuntimeFence();
+  return this.track(admitted?key:undefined,()=>{
+   if(notifyAdmission)fence?.onAdmission?.();
+   return this.runOwned(missionId,workId,runId,expectedRevision,admitted,activationActorId,fence,choice);
+  });
  }
  private async runOwned(missionId:string,workId:string,runId:string,expectedRevision:number,admitted:boolean,activationActorId:string,fence?:RuntimeFence,choice?:ExecutionChoice):Promise<RuntimeResult>{
   const initial=await this.current(missionId,workId);let preflight=this.preflight(initial.snapshot,workId,expectedRevision,choice);if(!admitted&&preflight.ready)preflight=hostBusyPreflight(preflight);
@@ -369,12 +371,16 @@ export class ConfiguredTextRuntime implements WorkRuntime {
   const monthlyStore=new Proxy(this.app.store,{get:(target,key)=>{if(key==='commit')return (input:Parameters<typeof target.commit>[0])=>{if(this.draining)throw new HostDrainError();return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});
   let monthly;try{monthly=await new MonthlyBudgetService(monthlyStore).admit({missionId,workId,runId,amount:initial.work.team?initial.work.budget.limit:this.options.outputTokenCap*teamCallCount(initial.work.team,true),expectedRevision,selection:executionSelection(this.options)});}catch(error){await new MonthlyBudgetService(monthlyStore).reconcile(undefined,undefined,undefined,undefined,{missionId,workId,runId,revision:expectedRevision}).catch(()=>{});throw error;}
   if(monthly.status!=='reserved'){const snapshot=await this.snapshot(missionId);return {status:monthly.status==='waiting'?'blocked':snapshot.value.works.find(w=>w.id===workId)?.runtimeRun?'already-started':'conflict',snapshot,reason:'Monthly admission is not a fresh reservation; no provider call was sent.'};}
-  expectedRevision=monthly.reservation!.revision;
+  const reservation=monthly.reservation!;expectedRevision=reservation.revision;
   try{
   const memories=pinnedMemoryInput(initial.snapshot.value,initial.work),prerequisiteRecords=resolvedPrerequisites(initial.snapshot.value,initial.work);
   const startedAt=Date.now(),ownership={hostSessionId:HOST_SESSION_ID,dispatchId:randomUUID(),startedAt,deadlineAt:startedAt+(this.options.runTimeoutMs??DEFAULT_RUN_TIMEOUT_MS)};
   const environment=await this.options.environment?.bind(missionId,initial.work,runId);
-  let activationFenced=false;const runtime=this,activationStore=new Proxy(this.app.store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{if(fence&&((await target.load(MEMBERS_ID))?.revision??0)!==fence.membersRevision)throw new RuntimeConfigurationChangedError(ROUTING_CHANGED);if(runtime.draining){activationFenced=true;throw new HostDrainError();}return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});const g=this.options.authorization!;let activation:CommitResult<Mission>;try{activation=await new Application(activationStore,[this.app.actor(activationActorId)]).dispatch({missionId,commandId:runId,expectedRevision,actorId:activationActorId,command:{type:'activate-runtime',workId,run:{...(environment?{environment}:{}),...(initial.work.team?{steeringVersion:1 as const,continuationVersion:1 as const,continuationConfig:this.continuationConfig()}:{}),toolTimeoutVersion:TOOL_TIMEOUT_VERSION,...(initial.work.team&&procedureSteps(initial.work.team).length>1?{roomVersion:1 as const}:{}),ownership,id:runId,authorizationId:g.id,criteriaHash:hash(initial.work.criteria),inputHash:workInputHash(initial.work),mode:g.mode,outputTokenCap:this.options.outputTokenCap,...(this.options.connectionBindings?{connectionBindings:this.options.connectionBindings}:{})}}});}catch(error){
+  let activationFenced=false;const runtime=this,activationStore=new Proxy(this.app.store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
+   if(fence&&((await target.load(MEMBERS_ID))?.revision??0)!==fence.membersRevision)throw new RuntimeConfigurationChangedError(ROUTING_CHANGED);
+   if(runtime.draining){activationFenced=true;throw new HostDrainError();}
+   return reservation.feedId===undefined?target.commit(input):withAdmissionFeed(reservation.feedId,()=>target.commit(input));
+  };const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});const g=this.options.authorization!;let activation:CommitResult<Mission>;try{activation=await new Application(activationStore,[this.app.actor(activationActorId)]).dispatch({missionId,commandId:runId,expectedRevision,actorId:activationActorId,command:{type:'activate-runtime',workId,run:{...(environment?{environment}:{}),...(initial.work.team?{steeringVersion:1 as const,continuationVersion:1 as const,continuationConfig:this.continuationConfig()}:{}),toolTimeoutVersion:TOOL_TIMEOUT_VERSION,...(initial.work.team&&procedureSteps(initial.work.team).length>1?{roomVersion:1 as const}:{}),ownership,id:runId,authorizationId:g.id,criteriaHash:hash(initial.work.criteria),inputHash:workInputHash(initial.work),mode:g.mode,outputTokenCap:this.options.outputTokenCap,...(this.options.connectionBindings?{connectionBindings:this.options.connectionBindings}:{})}}});}catch(error){
    if(error instanceof RuntimeConfigurationChangedError){return rejectedRun({...preflight,ready:false,diagnostics:[error.diagnostic]},await this.snapshot(missionId));}
    if(activationFenced||error instanceof HostDrainError||error instanceof Error&&error.name==='StorageContentionError'){throw error;}
    let snapshot:Snapshot<Mission>|undefined;try{snapshot=await this.snapshot(missionId);}catch{/* Admission remains unknown when exact readback is unavailable. */}
@@ -390,12 +396,13 @@ export class ConfiguredTextRuntime implements WorkRuntime {
  }
  resume(missionId:string,workId:string):Promise<RuntimeResult>{
   const admitted=!this.hasActiveAdmission();
-  if(admitted)this.#activeWorkKey=missionId+'\0'+workId;
-  return this.track(this.resumeOwned(missionId,workId,admitted),admitted);
+  return this.track(admitted?missionId+'\0'+workId:undefined,()=>this.resumeOwned(missionId,workId,admitted));
  }
- private track(task:Promise<RuntimeResult>,admitted:boolean){
-  this.runs.add(task);
-  void task.finally(()=>{if(admitted)this.#activeWorkKey=undefined;this.runs.delete(task);}).catch(()=>{});
+ private track(key:string|undefined,run:()=>Promise<RuntimeResult>){
+  const task:Promise<RuntimeResult>=Promise.resolve().then(async()=>{
+   try{return await run();}finally{this.runs.delete(task);}
+  });
+  this.runs.set(task,key);
   return task;
  }
  private async resumeOwned(missionId:string,workId:string,admitted:boolean):Promise<RuntimeResult>{
