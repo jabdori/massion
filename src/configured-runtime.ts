@@ -33,6 +33,7 @@ import {Application} from './application.ts';
 import {hash,DomainError,workInputHash,pinnedOrganization,pinnedWorkSources,workProducers} from './domain.ts';
 import {familyCheck} from './model-family.ts';
 import type {Mission,Work,Command,Actor,ModelSelection,Artifact,RuntimeOwnership,RuntimeConnectionBindings,ProviderDispatchClaim} from './domain.ts';
+import {withAdmissionFeed} from './storage.ts';
 import type {Store,Snapshot,CommitResult} from './storage.ts';
 import type {ProviderAdapter,ProviderDescriptor,ProviderOutcome,ProviderRequest} from './providers.ts';
 import {TextArtifactStore} from './text-artifacts.ts';
@@ -92,7 +93,7 @@ export interface WorkRuntime {
  activeWorkKey():string|undefined;
  /** Acquires the same slot as Work, or returns undefined when it is occupied. */
  runFixture<T>(run:()=>Promise<T>):Promise<T|undefined>;
- /** Clears a retained slot only when the original activation can be confirmed. */
+ /** Clears a retained slot when readback on the original feed settles the activation. */
  recheckAdmission?():Promise<boolean>;
  availability(mission:Mission):{ready:boolean;reason:string};
  /** `activationActorId` is the owner unless the assistant actor starts its own Work (`assistant-run:<turnId>`). */
@@ -110,7 +111,7 @@ export interface WorkRuntime {
  interrupt(missionId:string,workId:string):void;
 }
 /** The inspected routing state spans host settings and the separately journaled member assignments. */
-export interface RuntimeFence {configuration:string;membersRevision:number}
+export interface RuntimeFence {configuration:string;membersRevision:number;beforeActivation?:()=>Promise<void>}
 const runtimeFenceContext=new AsyncLocalStorage<RuntimeFence>();
 /** Keep the admission fence across runtime adapters, like the storage admission-feed context. */
 export function withRuntimeFence<T>(fence:RuntimeFence,action:()=>T):T{return runtimeFenceContext.run(fence,action);}
@@ -385,19 +386,37 @@ export class ConfiguredTextRuntime implements WorkRuntime {
   const memories=pinnedMemoryInput(initial.snapshot.value,initial.work),prerequisiteRecords=resolvedPrerequisites(initial.snapshot.value,initial.work);
   const startedAt=Date.now(),ownership={hostSessionId:HOST_SESSION_ID,dispatchId:randomUUID(),startedAt,deadlineAt:startedAt+(this.options.runTimeoutMs??DEFAULT_RUN_TIMEOUT_MS)};
   const environment=await this.options.environment?.bind(missionId,initial.work,runId);
-  let activationFenced=false;const runtime=this,activationStore=new Proxy(this.app.store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{if(fence&&((await target.load(MEMBERS_ID))?.revision??0)!==fence.membersRevision)throw new RuntimeConfigurationChangedError(ROUTING_CHANGED);if(runtime.draining){activationFenced=true;throw new HostDrainError();}return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});const g=this.options.authorization!;let activation:CommitResult<Mission>;try{activation=await new Application(activationStore,[this.app.actor(activationActorId)]).dispatch({missionId,commandId:runId,expectedRevision,actorId:activationActorId,command:{type:'activate-runtime',workId,run:{...(environment?{environment}:{}),...(initial.work.team?{steeringVersion:1 as const,continuationVersion:1 as const,continuationConfig:this.continuationConfig()}:{}),toolTimeoutVersion:TOOL_TIMEOUT_VERSION,...(initial.work.team&&procedureSteps(initial.work.team).length>1?{roomVersion:1 as const}:{}),ownership,id:runId,authorizationId:g.id,criteriaHash:hash(initial.work.criteria),inputHash:workInputHash(initial.work),mode:g.mode,outputTokenCap:this.options.outputTokenCap,...(this.options.connectionBindings?{connectionBindings:this.options.connectionBindings}:{})}}});}catch(error){
+  let activationSubmitted=false;
+  const runtime=this,activationStore=new Proxy(this.app.store,{get(target,key){
+   if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
+    if(fence?.beforeActivation)await fence.beforeActivation();
+    else if(fence&&((await target.load(MEMBERS_ID))?.revision??0)!==fence.membersRevision)throw new RuntimeConfigurationChangedError(ROUTING_CHANGED);
+    if(runtime.draining)throw new HostDrainError();
+    const submit=()=>{activationSubmitted=true;return target.commit(input);};
+    return reservation.feedId===undefined?submit():withAdmissionFeed(reservation.feedId,submit);
+   };
+   const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+  }});
+  const g=this.options.authorization!;let activation:CommitResult<Mission>;try{activation=await new Application(activationStore,[this.app.actor(activationActorId)]).dispatch({missionId,commandId:runId,expectedRevision,actorId:activationActorId,command:{type:'activate-runtime',workId,run:{...(environment?{environment}:{}),...(initial.work.team?{steeringVersion:1 as const,continuationVersion:1 as const,continuationConfig:this.continuationConfig()}:{}),toolTimeoutVersion:TOOL_TIMEOUT_VERSION,...(initial.work.team&&procedureSteps(initial.work.team).length>1?{roomVersion:1 as const}:{}),ownership,id:runId,authorizationId:g.id,criteriaHash:hash(initial.work.criteria),inputHash:workInputHash(initial.work),mode:g.mode,outputTokenCap:this.options.outputTokenCap,...(this.options.connectionBindings?{connectionBindings:this.options.connectionBindings}:{})}}});}catch(error){
    if(error instanceof RuntimeConfigurationChangedError){return rejectedRun({...preflight,ready:false,diagnostics:[error.diagnostic]},await this.snapshot(missionId));}
-   if(activationFenced||error instanceof HostDrainError||error instanceof Error&&error.name==='StorageContentionError'){throw error;}
+   if(!activationSubmitted||error instanceof HostDrainError||error instanceof Error&&error.name==='StorageContentionError'){throw error;}
+   const readActivation=async()=>{
+    const {feedId,snapshot}=await this.app.store.readState(missionId);
+    if(feedId===reservation.feedId)return snapshot;
+   };
+   const runIn=(snapshot:Snapshot<Mission>|null|undefined)=>snapshot?.value.works.find(work=>work.id===workId)?.runtimeRun;
    const matches=(snapshot:Snapshot<Mission>|null|undefined)=>{
-    const retained=snapshot?.value.works.find(work=>work.id===workId)?.runtimeRun;
+    const retained=runIn(snapshot);
     return retained?.id===runId&&retained.ownership?.dispatchId===ownership.dispatchId&&retained.ownership.hostSessionId===HOST_SESSION_ID;
    };
-   const snapshot=await this.snapshot(missionId).catch(()=>undefined);
+   const advanced=(snapshot:Snapshot<Mission>|null|undefined)=>!!snapshot&&snapshot.revision>expectedRevision&&runIn(snapshot)?.id!==runId;
+   const snapshot=await readActivation().catch(()=>undefined);
    if(snapshot&&matches(snapshot)){if(this.draining)return this.expire(missionId,workId,runId,ownership.dispatchId,Math.max(Date.now(),ownership.startedAt),'host-shutdown');throw new RunUnsettledError(missionId,workId,runId,snapshot,error);}
    if(snapshot&&error instanceof DomainError){throw error;}
+   if(snapshot&&advanced(snapshot))return {status:'conflict',snapshot};
    this.#unconfirmed={key:missionId+'\0'+workId,confirm:async()=>{
-    const state=await this.app.store.readState(missionId);
-    return state.feedId===reservation.feedId&&matches(state.snapshot);
+    const snapshot=await readActivation();
+    return matches(snapshot)||advanced(snapshot);
    }};
    throw new RunAdmissionUnknownError(runId,error);
   }

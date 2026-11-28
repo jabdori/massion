@@ -33,7 +33,7 @@ import type {ExecutionAuthorization,ExecutionChoice,ProfilePermission,DefaultRes
 import type {WorkRuntime} from './configured-runtime.ts';
 import {HostDrainError} from './runtime-lifetime.ts';
 import {callTool} from './tool-call.ts';
-import {FIXTURE_RUN_KEY,workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
+import {FIXTURE_RUN_KEY,workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,withRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
 import type {TextArtifactStore} from './text-artifacts.ts';
 import {boundedPlainJson} from './bounded-json.ts';
 import {ASSISTANT_CONVERSATION_PREFIX} from './assistant-conversation.ts';
@@ -200,7 +200,13 @@ export class ConnectionWorkbench implements WorkRuntime {
   return true;
  }
  beginDrain(){this.#draining=true;this.#options.stopSecretSources?.();this.#shadowStop.abort();for(const slot of this.#active.values())if(slot instanceof SelectableTextRuntime)slot.beginDrain();}
- async drain(){this.beginDrain();await Promise.all(Array.from(this.#active.values(),slot=>slot instanceof SelectableTextRuntime?slot.drain():slot));await Promise.allSettled([...this.#shadowJobs]);await this.#options.drainSecretSources?.();}
+ async drain(){
+  this.beginDrain();
+  const results=await Promise.allSettled(Array.from(this.#active.values(),slot=>slot instanceof SelectableTextRuntime?slot.drain():slot));
+  const failure=results.find(result=>result.status==='rejected');
+  try{await Promise.allSettled([...this.#shadowJobs]);await this.#options.drainSecretSources?.();}
+  finally{if(failure)throw failure.reason;}
+ }
  /** Another host on the same database may have narrowed settings or changed the activation aggregate; stored revisions are checked before admission. */
  async #storedSettingsCheck(forRepresentative=false):Promise<ConnectionDiagnostic|undefined>{
   const settings=this.settingsStore();
@@ -249,13 +255,14 @@ export class ConnectionWorkbench implements WorkRuntime {
  }
  async run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string){
   if(this.#draining)throw new DomainError('Local host is draining; no new run is admitted.');choice=structuredClone(choice);const key=missionId+'\0'+workId;if(this.#active.size)return (await this.#busy(missionId,workId,expectedRevision,choice))!;
-  const inherited=currentRuntimeFence(),fence=inherited?structuredClone(inherited):await captureRuntimeFence(this.#store,this);const changed=await checkRuntimeFence(this.#store,this,fence);
+  const inherited=currentRuntimeFence(),fence=inherited?{...inherited}:await captureRuntimeFence(this.#store,this);const changed=await checkRuntimeFence(this.#store,this,fence);
   if(this.#draining)throw new DomainError('Local host is draining; no new run is admitted.');if(changed)return this.#blockedRun(missionId,workId,expectedRevision,choice,changed);if(this.#active.size)return (await this.#busy(missionId,workId,expectedRevision,choice))!;
-  const runtime=this,original=fence,guarded=new Proxy(this.#store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
-   if(input.events.some(e=>(e as {type?:string}).type==='activate-runtime')){const changed=await checkRuntimeFence(target,runtime,original);if(changed)throw new RuntimeConfigurationChangedError(changed);if(runtime.#draining)throw new HostDrainError();}
-   return target.commit(input);
-  };const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});
-  const router=this.router(guarded);this.#active.set(key,router);try{return await router.run(missionId,workId,runId,expectedRevision,choice,activationActorId);}finally{if(router.activeWorkKey()===undefined&&this.#active.get(key)===router)this.#active.delete(key);}
+  const beforeActivation=async()=>{
+   const changed=await checkRuntimeFence(this.#store,this,fence);
+   if(changed)throw new RuntimeConfigurationChangedError(changed);
+   if(this.#draining)throw new HostDrainError();
+  };
+  const router=this.router();this.#active.set(key,router);try{return await withRuntimeFence({...fence,beforeActivation},()=>router.run(missionId,workId,runId,expectedRevision,choice,activationActorId));}finally{if(router.activeWorkKey()===undefined&&this.#active.get(key)===router)this.#active.delete(key);}
  }
  async resume(missionId:string,workId:string){
   if(this.#draining)throw new HostDrainError();const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');

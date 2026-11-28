@@ -99,7 +99,7 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
  const requestOrigin=()=>authenticate!==undefined||options.connections?.list().liveExecutionEnabled===true?'owner-typed' as const:'unattributed' as const;
  const supported=options.protocol?.supported??protocolSupport,features=options.protocol?.features??protocolFeatures;
  protocolConnection(supported,supported,options.protocol?.installed,features);
- const drainTimeoutMs=options.drainTimeoutMs??10000;if(!Number.isSafeInteger(drainTimeoutMs)||drainTimeoutMs<1||drainTimeoutMs>30000)throw new Error('Invalid bounded host drain timeout');let draining=false,unsettled=false,drainPromise:Promise<{status:'drained'|'unsettled';timedOut:boolean}>|undefined;let fixtureTask:ReturnType<typeof runGrowthScenario>|undefined;const ownerStore=new Proxy(store,{get(target,key){if(key==='commit')return (input:Parameters<typeof store.commit>[0])=>{if(draining)throw new HostDrainError();return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});const product=new ProductService(ownerStore,options.providers,options.connections??options.runtime,options.artifacts);
+ const drainTimeoutMs=options.drainTimeoutMs??10000;if(!Number.isSafeInteger(drainTimeoutMs)||drainTimeoutMs<1||drainTimeoutMs>30000)throw new Error('Invalid bounded host drain timeout');let draining=false,unsettled=false,drainPromise:Promise<{status:'drained'|'unsettled';timedOut:boolean}>|undefined;let fixtureTask:Promise<Awaited<ReturnType<typeof runGrowthScenario>>|undefined>|undefined;const ownerStore=new Proxy(store,{get(target,key){if(key==='commit')return (input:Parameters<typeof store.commit>[0])=>{if(draining)throw new HostDrainError();return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});const product=new ProductService(ownerStore,options.providers,options.connections??options.runtime,options.artifacts);
  // Conversation host steps (settle, outcome) must still commit while draining; new owner turns are refused by the service itself.
  const secretSlots=options.secretSlots??new KeychainSecretSlots(),secretRequests=new SecretRequestsService(ownerStore,secretSlots,options.secretVaults);
  const assistant=new AssistantService(store,product,options.connections,{members:()=>members.roster(),ownerStore});
@@ -192,7 +192,7 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
     if(!authenticate||envelope||req.headers['x-massion-request-origin']!=='host'||req.url!=='/host/work-count'){send(403,{});return;}
     await product.runtime?.recheckAdmission?.();
     const active=new Set<string>();
-    const slot=product.runtime?.activeWorkKey()??(fixtureTask?FIXTURE_RUN_KEY:undefined);
+    const slot=product.runtime?product.runtime.activeWorkKey():fixtureTask?FIXTURE_RUN_KEY:undefined;
     if(slot!==undefined)active.add(slot);
     for(const chat of [assistant,...memberChats.values()])for(const key of chat.answeringTurnKeys())active.add(key);
     send(200,{count:active.size+browserSessions.activeReadCount});return;
@@ -401,11 +401,11 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
     if(Object.keys(body).length!==0){send(400,{error:'This route accepts only the built-in fixture command'});return;}
     if(fixtureTask||product.runtime?.activeWorkKey()===FIXTURE_RUN_KEY){send(409,{error:'A fixture is already running; observe its state before starting another'});return;}
     const run=()=>runGrowthScenario(store,workspaceRoot);
-    try{
-     const result=product.runtime?await product.runtime.runFixture(run):await (fixtureTask=Promise.resolve().then(run));
-     if(!result){send(409,{});return;}
-     send(201,{missionId:result.missionId,revision:result.snapshot?.revision,evidenceClass:'fixture'});
-    }finally{if(!product.runtime)fixtureTask=undefined;}return;
+    fixtureTask=product.runtime?product.runtime.runFixture(run):Promise.resolve().then(run);
+    let result;
+    try{result=await fixtureTask;}finally{fixtureTask=undefined;}
+    if(!result){await product.runtime?.recheckAdmission?.();send(409,{});return;}
+    send(201,{missionId:result.missionId,revision:result.snapshot?.revision,evidenceClass:'fixture'});return;
    }
    send(404,{error:'Unknown route'});
    };
