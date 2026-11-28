@@ -91,7 +91,7 @@ test('standalone selectable runtime retains the original member fence through it
  assert.equal(result.status,'blocked');assert.deepEqual(f.calls,[]);assert.equal((await f.current()).value.works[0].runtimeRun,undefined);
 });
 
-test('drain during the final routing fence remains a definite pre-admission refusal',async t=>{
+test('drain during the final routing fence remains a definite pre-admission refusal',{timeout:10000},async t=>{
  const f=await fixture(t),{HostDrainError}=await import('../src/runtime-lifetime.ts');let activation=false,drained=false,memberReads=0;
  f.hooks.lookup=async id=>{if(id==='drain-fence')activation=true;};f.hooks.load=async id=>{if(activation&&!drained&&id===MEMBERS_ID&&++memberReads===2){drained=true;f.runtime.beginDrain();}};
  await assert.rejects(f.product.run('mission',f.ids[0]!,'drain-fence',(await f.current()).revision),HostDrainError);

@@ -4,11 +4,6 @@ import type { DatabaseRequestFn } from './database-tls.ts';
 
 const admissionFeed = new AsyncLocalStorage<string>();
 const commitAdmission = new AsyncLocalStorage<() => void>();
-const commitOutcomeUnknown = new AsyncLocalStorage<() => void>();
-/** Observe an ambiguous commit before its ordinary operation lookup. */
-export function withCommitOutcomeObserver<R>(observe: () => void, action: () => R): R {
-  return commitOutcomeUnknown.run(observe, action);
-}
 // 대기열이 끝난 시점에 요청의 변경 가능한 승인 조건을 다시 확인합니다.
 export function withCommitAdmission<R>(check: () => void, action: () => R): R {
   return commitAdmission.run(check, action);
@@ -900,7 +895,6 @@ export class SurrealStore<T> implements Store<T> {
       return commitResult<T>(result);
     } catch (cause) {
       if(cause instanceof FeedAdmissionError)throw cause;
-      if(!(cause instanceof StorageQueryError))commitOutcomeUnknown.getStore()?.();
       // A timeout, disconnect, malformed response, or proxy error may follow a commit.
       // Read operation identity once; never retransmit COMMIT_QUERY automatically.
       try {

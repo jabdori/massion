@@ -33,7 +33,7 @@ import type {ExecutionAuthorization,ExecutionChoice,ProfilePermission,DefaultRes
 import type {WorkRuntime} from './configured-runtime.ts';
 import {HostDrainError} from './runtime-lifetime.ts';
 import {callTool} from './tool-call.ts';
-import {FIXTURE_RUN_KEY,WorkAdmission,workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,withRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
+import {FIXTURE_RUN_KEY,workAdmissionPreflight,hostBusyPreflight,rejectedRun,captureRuntimeFence,checkRuntimeFence,currentRuntimeFence,RuntimeConfigurationChangedError,ROUTING_CHANGED,intakeMissionSupported} from './configured-runtime.ts';
 import type {TextArtifactStore} from './text-artifacts.ts';
 import {boundedPlainJson} from './bounded-json.ts';
 import {ASSISTANT_CONVERSATION_PREFIX} from './assistant-conversation.ts';
@@ -150,8 +150,7 @@ export class ConnectionWorkbench implements WorkRuntime {
  #runtimeWrites:Promise<unknown>=Promise.resolve();
  readonly #shadowStop=new AbortController();readonly #shadowJobs=new Set<Promise<unknown>>();readonly #discoveryWrites=new Set<{connectionId:string;promise:Promise<void>}>();
  readonly #store:Store<Mission>;readonly #artifacts:TextArtifactStore;readonly #options:ConnectionOptions;#enrolling=false;
- readonly #connections=new Map<string,ConnectionState>();readonly #profiles=new Map<string,{connectionId:string;profile:ModelConnectionProfile}>();#grants:ExecutionAuthorization[]=[];#generation=0;#draining=false;readonly #active=new Map<WorkAdmission,SelectableTextRuntime>();
- #slot?:WorkAdmission;
+ readonly #connections=new Map<string,ConnectionState>();readonly #profiles=new Map<string,{connectionId:string;profile:ModelConnectionProfile}>();#grants:ExecutionAuthorization[]=[];#generation=0;#draining=false;readonly #active=new Map<string,SelectableTextRuntime>();#runningFixture=false;
  #routes:DefaultRoute[]=[];#groups:ModelGroup[]=[];#revoked:string[]=[];readonly #turns=new Set<symbol>();readonly #scope?:string;#revision=0;#updatedAt:string|null=null;#saving=false;#pending=false;#unknown=false;readonly #activationOn=new Set<string>();#routeChoice:RouteChoice|null=null;#routeClosedAt:number|null=null;#activationRevision=0;
  #selectionCommits=0;
  #activationUnknown=false;
@@ -191,10 +190,15 @@ export class ConnectionWorkbench implements WorkRuntime {
  #differentFamilyAvailable(producers:readonly {provider:string;model:string}[],outputTokenCap:number){return [DEFAULT_GROUP,...this.#groups.filter(g=>g.role!=='discriminator').map(g=>g.id)].some(id=>{const c=this.#choose(id,{outputTokenCap,producers});return c.status==='chosen'&&c.relation==='different-family';});}
  configuration(){const defaultRoutes=this.#routeViews();return {...this.router().configuration(),defaultRoutes,modelGroups:structuredClone(this.#groups),representative:this.#effectiveRepresentative(),selectionRequired:!defaultRoutes.some(r=>r.status==='active')};}
  availability(mission:Mission){return this.router().availability(mission);}
- preflight(snapshot:Snapshot<Mission>,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.#pending||this.#unknown){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return {...result,ready:false,diagnostics:[...result.diagnostics,SETTINGS_BLOCKED]};}const active=this.activeWorkKey();if(active!==undefined&&active!==`${snapshot.value.id}\0${workId}`){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return result.ready?hostBusyPreflight(result):result;}return this.router().preflight(snapshot,workId,expectedRevision,choice);}
- hasActiveAdmission(){return this.activeWorkKey()!==undefined;}
- activeWorkKey(){return this.#slot?.key;}
- hasUnsettledAdmission(){return this.#slot?.unsettled??false;}
+ preflight(snapshot:Snapshot<Mission>,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.#pending||this.#unknown){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return {...result,ready:false,diagnostics:[...result.diagnostics,SETTINGS_BLOCKED]};}if(this.hasActiveAdmission()&&!this.#active.has(`${snapshot.value.id}\0${workId}`)){const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return result.ready?hostBusyPreflight(result):result;}return this.router().preflight(snapshot,workId,expectedRevision,choice);}
+ hasActiveAdmission(){return this.#runningFixture||this.#active.size>0;}
+ activeWorkKey(){return this.#runningFixture?FIXTURE_RUN_KEY:this.#active.keys().next().value;}
+ async runFixture<T>(run:()=>Promise<T>){
+  if(this.#draining)throw new HostDrainError();
+  if(this.hasActiveAdmission())return;
+  this.#runningFixture=true;
+  try{return await run();}finally{this.#runningFixture=false;}
+ }
  beginDrain(){this.#draining=true;this.#options.stopSecretSources?.();this.#shadowStop.abort();for(const runtime of this.#active.values())runtime.beginDrain();}
  async drain(){this.beginDrain();await Promise.all([...this.#active.values()].map(runtime=>runtime.drain()));await Promise.allSettled([...this.#shadowJobs]);await this.#options.drainSecretSources?.();}
  /** Another host on the same database may have narrowed settings or changed the activation aggregate; stored revisions are checked before admission. */
@@ -236,26 +240,16 @@ export class ConnectionWorkbench implements WorkRuntime {
  async checkConfiguration(configuration:string){if(this.#pending||this.#unknown)return SETTINGS_BLOCKED;const stored=await this.#storedSettingsCheck();return stored??(hash(this.configuration())!==configuration?ROUTING_CHANGED:undefined);}
  async #blockedRun(missionId:string,workId:string,expectedRevision:number,choice:ExecutionChoice|undefined,diagnostic:ConnectionDiagnostic){const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return rejectedRun({...result,ready:false,diagnostics:[...result.diagnostics,diagnostic]},snapshot);}
  /** Capacity is observed at entry and again after the settings read: a request made while the host is busy is refused, never deferred. */
- async #busy(missionId:string,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.activeWorkKey()===missionId+'\0'+workId)return {status:'already-started' as const,snapshot:(await this.#store.load(missionId))!,reason:'This Work has an active dispatch.'};const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return rejectedRun(result.ready?hostBusyPreflight(result):result,snapshot);}
- async runFixture<T>(run:()=>Promise<T>){
-  if(this.#draining)throw new HostDrainError();
-  if(this.hasActiveAdmission())return;
-  const slot=this.#slot=new WorkAdmission(FIXTURE_RUN_KEY);
-  try{return await run();}finally{slot.finish();}
- }
+ async #busy(missionId:string,workId:string,expectedRevision:number,choice?:ExecutionChoice){if(this.#active.has(missionId+'\0'+workId))return {status:'already-started' as const,snapshot:(await this.#store.load(missionId))!,reason:'This Work has an active dispatch.'};const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');const result=workAdmissionPreflight(snapshot,workId,expectedRevision,choice?.outputTokenCap);return rejectedRun(result.ready?hostBusyPreflight(result):result,snapshot);}
  async run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string){
-  if(this.#draining)throw new DomainError('Local host is draining; no new run is admitted.');choice=structuredClone(choice);if(this.hasActiveAdmission())return this.#busy(missionId,workId,expectedRevision,choice);
+  if(this.#draining)throw new DomainError('Local host is draining; no new run is admitted.');choice=structuredClone(choice);const key=missionId+'\0'+workId;if(this.hasActiveAdmission())return this.#busy(missionId,workId,expectedRevision,choice);
   const inherited=currentRuntimeFence(),fence=inherited?{...inherited}:await captureRuntimeFence(this.#store,this);const changed=await checkRuntimeFence(this.#store,this,fence);
   if(this.#draining)throw new DomainError('Local host is draining; no new run is admitted.');if(changed)return this.#blockedRun(missionId,workId,expectedRevision,choice,changed);if(this.hasActiveAdmission())return this.#busy(missionId,workId,expectedRevision,choice);
-  const beforeActivation=async()=>{
-   const changed=await checkRuntimeFence(this.#store,this,fence);
-   if(changed)throw new RuntimeConfigurationChangedError(changed);
-   if(this.#draining)throw new HostDrainError();
-  };
-  const router=this.router(),slot=this.#slot=new WorkAdmission(missionId+'\0'+workId);this.#active.set(slot,router);
-  fence.onAdmission?.();
-  try{return await withRuntimeFence({...fence,beforeActivation},()=>router.run(missionId,workId,runId,expectedRevision,choice,activationActorId,slot));}
-  finally{this.#active.delete(slot);}
+  const runtime=this,original=fence,guarded=new Proxy(this.#store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
+   if(input.events.some(e=>(e as {type?:string}).type==='activate-runtime')){const changed=await checkRuntimeFence(target,runtime,original);if(changed)throw new RuntimeConfigurationChangedError(changed);if(runtime.#draining)throw new HostDrainError();}
+   return target.commit(input);
+  };const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}});
+  const router=this.router(guarded);this.#active.set(key,router);try{fence.onAdmission?.();return await router.run(missionId,workId,runId,expectedRevision,choice,activationActorId);}finally{this.#active.delete(key);}
  }
  async resume(missionId:string,workId:string){
   if(this.#draining)throw new HostDrainError();const snapshot=await this.#store.load(missionId);if(!snapshot)throw new DomainError('Unknown Mission');
@@ -265,12 +259,11 @@ export class ConnectionWorkbench implements WorkRuntime {
   const runtime=this,guarded=new Proxy(this.#store,{get(target,key){if(key==='commit')return async(input:Parameters<typeof target.commit>[0])=>{
    if(input.events.some(e=>(e as {type?:string}).type==='resume-runtime')){const changed=await checkRuntimeFence(target,runtime,fence);if(changed)throw new RuntimeConfigurationChangedError(changed);if(runtime.#draining)throw new HostDrainError();}
    return target.commit(input);
-  };const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),router=this.router(guarded);
-  if(this.#draining)throw new HostDrainError();const slot=this.#slot=new WorkAdmission(missionId+'\0'+workId);this.#active.set(slot,router);try{return await router.resume(missionId,workId,slot);}finally{this.#active.delete(slot);}
+  };const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),router=this.router(guarded),key=missionId+'\0'+workId;
+  if(this.#draining)throw new HostDrainError();this.#active.set(key,router);try{return await router.resume(missionId,workId);}finally{this.#active.delete(key);}
  }
- #runtimeFor(key:string){return this.#slot?.key===key?this.#active.get(this.#slot):undefined;}
- owns(missionId:string,workId:string,runId:string){return this.#runtimeFor(missionId+'\0'+workId)?.owns(missionId,workId,runId)??false;}
- interrupt(missionId:string,workId:string){this.#runtimeFor(missionId+'\0'+workId)?.interrupt(missionId,workId);}
+ owns(missionId:string,workId:string,runId:string){return this.#active.get(missionId+'\0'+workId)?.owns(missionId,workId,runId)??false;}
+ interrupt(missionId:string,workId:string){this.#active.get(missionId+'\0'+workId)?.interrupt(missionId,workId);}
  private version(){return hash({connections:[...this.#connections.values()].map(c=>c.configHash),profiles:[...this.#profiles.values()].map(v=>hash(v.profile)),grants:this.#grants,routes:this.#routes,revoked:this.#revoked,representative:this.#effectiveRepresentative(),groups:this.#groups});}
  #firstCandidate(logins?:readonly {providerType:string;status:string}[],origin:SendOrigin='unattributed'):{connectionId:string;model:string}|null{
   if(!this.#builtin()||this.#pending||this.#unknown||!Array.isArray(logins))return null;
@@ -634,7 +627,7 @@ export class ConnectionWorkbench implements WorkRuntime {
  }
  async #withSettingsWrite<T>(write:()=>Promise<T>,credentialConnectionId?:string):Promise<T>{
   ensure(this.#turns.size===0,'A conversation turn pins the Representative route. Wait for its answer before changing connection settings.');
-  ensure(!this.#pending&&!this.#selectionCommits,'Another connection settings change is being saved. Refresh and try again.');ensure(this.#active.size===0||credentialConnectionId!==undefined&&this.#active.size===1&&this.#providerCalls===0&&this.#repairs.size===1&&[...this.#repairs.values()].every(p=>p.blocker.connectionId===credentialConnectionId&&this.activeWorkKey()===p.missionId+'\0'+p.workId&&!p.signal.aborted),'Active Work pins its connections. Observe completion or cancellation before changing connection settings.');this.#pending=true;
+  ensure(!this.#pending&&!this.#selectionCommits,'Another connection settings change is being saved. Refresh and try again.');ensure(this.#active.size===0||credentialConnectionId!==undefined&&this.#active.size===1&&this.#providerCalls===0&&this.#repairs.size===1&&[...this.#repairs.values()].every(p=>p.blocker.connectionId===credentialConnectionId&&this.#active.has(p.missionId+'\0'+p.workId)&&!p.signal.aborted),'Active Work pins its connections. Observe completion or cancellation before changing connection settings.');this.#pending=true;
   try{
    if(this.#unknown){await this.#reload();throw new DomainError('Stored settings were read again after an unknown write outcome. Check them before changing again.');}
    return await write();

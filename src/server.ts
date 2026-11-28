@@ -190,7 +190,6 @@ export function createWorkbench(store:Store<Mission>,workspaceRoot:string,option
    if(method==='GET'&&url.pathname==='/health'){send(200,{status:'ready',mode:'local-development',provider:'unavailable',fixture:'explicit-development-route-only',osSandbox:confinementStatus()});return;}
    if(method==='GET'&&url.pathname==='/host/work-count'){
     if(!authenticate||envelope||req.headers['x-massion-request-origin']!=='host'||req.url!=='/host/work-count'){send(403,{});return;}
-    if(product.runtime?.hasUnsettledAdmission()){send(200,{count:'unknown'});return;}
     const active=new Set<string>();
     const slot=product.runtime?product.runtime.activeWorkKey():running?FIXTURE_RUN_KEY:undefined;
     if(slot!==undefined)active.add(slot);

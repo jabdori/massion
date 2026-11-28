@@ -1,7 +1,7 @@
 import {MonthlyBudgetService,MONTHLY_BUDGET_ID} from '../src/monthly-budget.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {EventEmitter,once} from 'node:events';
+import {once} from 'node:events';
 import {createConnection} from 'node:net';
 import {Application} from '../src/application.ts';
 import {ConfiguredTextRuntime} from '../src/configured-runtime.ts';
@@ -10,8 +10,6 @@ import {HOST_SESSION_ID} from '../src/runtime-lifetime.ts';
 import {validateMissionJournalLineage} from '../src/backup-lineage.ts';
 import {lifetimeFixture as fixture} from './support/runtime-lifetime-fixture.ts';
 import {growthStore} from './support/growth-fixture.ts';
-import {FeedAdmissionError,InMemoryStore,type CommitInput} from '../src/storage.ts';
-import type {Mission} from '../src/domain.ts';
 const pause=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 for(const durable of [false,true])test(`${durable?'actual SurrealDB':'in-memory fixture'} owned drain settles ignored abort with original uncertainty, conversation and accepted Record intact`,{skip:durable&&!process.env.SURREAL_TEST_RUNTIME},async t=>{
  const f=await fixture(t,durable,{hold:'executor'});await f.product.appendWorkMessage('mission',{commandId:'original-message',expectedRevision:(await f.current()).revision,workId:'work',messageId:'original-message',replyTo:null,text:'Original discussion <img src=x>'});const original=structuredClone((await f.current()).value),run=f.runtime.run('mission','fresh','drain-run',(await f.current()).revision);await f.until(()=>f.calls.length===1);const before=(await f.current()).value.works.find(w=>w.id==='fresh')!;f.runtime.beginDrain();const result=await run,w=result.snapshot.value.works.find(w=>w.id==='fresh')!;assert.equal(result.status,'blocked');assert.equal(w.runtimeInterruption?.reason,'host-shutdown');assert.ok(w.runtimeInterruption!.observedAt<w.runtimeRun!.ownership!.deadlineAt);assert.equal(w.runtimeRun?.ownership?.hostSessionId,HOST_SESSION_ID);assert.equal(w.effects[0]!.status,'unknown');assert.deepEqual(w.effects[0]!.providerDispatch,before.effects[0]!.providerDispatch);assert.equal(w.budget.reserved,4);assert.equal(w.budget.measured,null);assert.equal(w.record,undefined);assert.equal(f.calls[0]!.signal.aborted,true);assert.deepEqual(result.snapshot.value.conversations,original.conversations);assert.deepEqual(result.snapshot.value.works[0],original.works[0]);const journal=await f.journal();validateMissionJournalLineage(journal);f.runtime.beginDrain();f.release();await pause(30);assert.deepEqual(await f.journal(),journal);assert.equal(f.calls.length,1);const fresh=new ConfiguredTextRuntime(f.store,f.config);assert.equal((await fresh.run('mission','fresh','not-replayed',(await f.current()).revision)).status,'already-started');assert.equal(f.calls.length,1);
@@ -36,36 +34,8 @@ test('durable shutdown closure failure surfaces admitted-unsettled and cannot be
  const f=await fixture(t,false,{hold:'executor'}),store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:any)=>{if(input.events.some((e:any)=>e.type==='stop-owned-runtime'))throw Error('Owned fixture unavailable during drain closure');return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),runtime=new ConfiguredTextRuntime(store,f.config),server=createWorkbench(store,f.root,{runtime,drainTimeoutMs:3000});server.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();assert.ok(address&&typeof address==='object');const response=fetch(`http://127.0.0.1:${address.port}/missions/mission/run`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId:'unsettled-drain',workId:'fresh',expectedRevision:(await f.current()).revision})});await f.until(()=>f.calls.length===1);const drain=server.drain(),r=await response;assert.equal(r.status,503);assert.equal((await r.json()).outcome,'admitted-unsettled');assert.deepEqual(await drain,{status:'unsettled',timedOut:false});assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeInterruption,undefined);
 });
 
-test('admission unknown without exact readback reports unsettled shutdown, never false clean',async t=>{
+test('admission unknown without exact readback reports unsettled shutdown, never false clean',{timeout:10000},async t=>{
  const f=await fixture(t);let held=false,closed=false,release!:()=>void;const gate=new Promise<void>(r=>release=r);t.after(()=>release());const store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:any)=>{const result=await target.commit(input);if(!held&&input.commandId==='unknown-activation'){held=true;await gate;closed=true;throw Error('Owned committed activation ACK lost');}return result;};if(key==='load')return async(id:string)=>{if(closed)throw Error('Owned readback unavailable');return target.load(id);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),runtime=new ConfiguredTextRuntime(store,f.config),server=createWorkbench(store,f.root,{runtime,drainTimeoutMs:3000});server.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();assert.ok(address&&typeof address==='object');const response=fetch(`http://127.0.0.1:${address.port}/missions/mission/run`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId:'unknown-activation',workId:'fresh',expectedRevision:(await f.current()).revision})});await f.until(()=>held);const drain=server.drain();release();const r=await response;assert.equal(r.status,503);assert.equal((await r.json()).outcome,'unknown');assert.deepEqual(await drain,{status:'unsettled',timedOut:false});assert.equal(f.calls.length,0);assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeRun!.id,'unknown-activation');
-});
-
-test('an activation invoked directly cannot write to a feed substituted after reservation',{timeout:10000},async t=>{
- const f=await fixture(t),other=new InMemoryStore<Mission>(),gate=new EventEmitter();
- for(const op of await f.journal()){
-  const {aggregateId:id,expectedRevision,commandId,fingerprint,value,events,outbox}=op;
-  assert.equal((await other.commit({id,expectedRevision,commandId,fingerprint,value,events,outbox})).status,'committed');
- }
- const commandId='activate-on-original-feed',held=once(gate,'held',{signal:t.signal});
- const store=new Proxy(f.store,{get(target,key){
-  if(key==='commit')return async(input:CommitInput<Mission>)=>{
-   if(input.commandId!==commandId)return target.commit(input);
-   const proceed=once(gate,'continue',{signal:t.signal});gate.emit('held');await proceed;
-   return other.commit(input);
-  };
-  const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
- }}),runtime=new ConfiguredTextRuntime(store,f.config);
- const run=runtime.run('mission','fresh',commandId,(await f.current()).revision);void run.catch(()=>{});
- try{
-  await Promise.race([held,run.then(()=>assert.fail('Activation did not reach the substituted feed'))]);
-  gate.emit('continue');
-  await run.catch(()=>{});
-  assert.equal((await other.load('mission'))!.value.works.find(work=>work.id==='fresh')!.runtimeRun,undefined);
-  await assert.rejects(run,FeedAdmissionError);
-  assert.equal(runtime.activeWorkKey(),undefined);
-  assert.equal(await runtime.runFixture(async()=>true),true);
-  assert.equal((await runtime.run('mission','fresh','retry-on-original-feed',(await f.current()).revision)).status,'settled');
- }finally{gate.emit('continue');}
 });
 
 test('host drain waits for its owned runtime even when no HTTP response socket remains',async t=>{
@@ -82,6 +52,6 @@ for(const monthly of [false,true])test((monthly?'monthly budget':'owner mutation
 test('HTTP mutation with already-started incomplete body is rejected when body completes during drain',async t=>{
  const f=await fixture(t),server=createWorkbench(f.store,f.root,{drainTimeoutMs:3000});server.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();assert.ok(address&&typeof address==='object');const body=JSON.stringify({commandId:'late-body',expectedRevision:(await f.current()).revision,workId:'work',messageId:'late-body',replyTo:null,text:'Never submitted after drain'}),socket=createConnection(address.port,'127.0.0.1');let response='';socket.on('data',d=>response+=String(d));socket.on('error',()=>{});await once(socket,'connect');socket.write(`POST /missions/mission/work-message HTTP/1.1\r\nHost: 127.0.0.1:${address.port}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n`+body.slice(0,1));await pause(20);const before=await f.journal(),closed=once(socket,'close'),drain=server.drain();socket.end(body.slice(1));await closed;assert.match(response,/503/);assert.match(response,/rejected/);assert.deepEqual(await drain,{status:'drained',timedOut:false});assert.deepEqual(await f.journal(),before);
 });
-for(const kind of ['domain','rollback'])test(`definite ${kind} rejection at activation never becomes an uncertain admitted run during drain`,async t=>{
+for(const kind of ['domain','rollback'])test(`definite ${kind} rejection at activation never becomes an uncertain admitted run during drain`,{timeout:10000},async t=>{
  const f=await fixture(t),{DomainError}=await import('../src/domain.ts');let held=false,release!:()=>void;const gate=new Promise<void>(r=>release=r);t.after(()=>release());const store=new Proxy(f.store,{get(target,key){if(key==='commit')return async(input:any)=>{if(input.commandId==='definite-activation'){held=true;await gate;const error=kind==='domain'?new DomainError('Definite original input binding rejection'):Object.assign(new Error('Definite fixture transaction rollback'),{name:'StorageContentionError'});throw error;}return target.commit(input);};const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;}}),runtime=new ConfiguredTextRuntime(store,f.config),before=await f.journal(),run=runtime.run('mission','fresh','definite-activation',(await f.current()).revision);void run.catch(()=>{});await f.until(()=>held);const drain=runtime.drain();release();await assert.rejects(run,/Definite/);await drain;const retained=await f.journal();assert.deepEqual(retained.filter(op=>op.aggregateId!==MONTHLY_BUDGET_ID),before);const service=new MonthlyBudgetService(f.store),budget=await service.read();assert.equal(budget.limit,null);assert.ok(budget.reserved>0,'a drained host leaves cleanup to restart');assert.deepEqual(await f.journal(),retained);await service.reconcile();assert.equal((await service.read()).reserved,0);validateMissionJournalLineage(retained);assert.equal(f.calls.length,0);assert.equal((await f.current()).value.works.find(w=>w.id==='fresh')!.runtimeRun,undefined);
 });

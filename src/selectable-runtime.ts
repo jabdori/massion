@@ -1,5 +1,5 @@
 /** User choices bind to host-authorized immutable profiles before any runtime effect. */
-import {ConfiguredTextRuntime,FIXTURE_RUN_KEY,WorkAdmission,workAdmissionPreflight,rejectedRun,hostBusyPreflight,hasUnsettledRuns,currentRuntimeFence} from './configured-runtime.ts';
+import {ConfiguredTextRuntime,FIXTURE_RUN_KEY,currentRuntimeFence,workAdmissionPreflight,rejectedRun,hostBusyPreflight,hasUnsettledRuns} from './configured-runtime.ts';
 import {HostDrainError} from './runtime-lifetime.ts';
 import type {WorkRuntime,RuntimeResult,ConfiguredRuntimeOptions} from './configured-runtime.ts';
 import type {Mission} from './domain.ts';
@@ -18,8 +18,8 @@ export interface SelectionPreflight {missionId:string;workId:string;revision:num
 export class SelectableTextRuntime implements WorkRuntime {
  readonly #store:Store<Mission>;readonly #catalog:ConnectionCatalog;readonly #grants:readonly ExecutionAuthorization[];readonly #artifacts:TextArtifactStore;
  #draining=false;
- #slot?:WorkAdmission;
- readonly #active=new Map<WorkAdmission,ConfiguredTextRuntime>();
+ #runningFixture=false;
+ readonly #active=new Map<string,ConfiguredTextRuntime|undefined>();
  readonly #runs=new Set<Promise<RuntimeResult>>();
  readonly #moderateRoom:ConfiguredRuntimeOptions['moderateRoom'];readonly #serializeWrite:ConfiguredRuntimeOptions['serializeWrite'];readonly #repairCredential:ConfiguredRuntimeOptions['repairCredential'];
  readonly #environment:(()=>ConfiguredRuntimeOptions['environment'])|undefined;
@@ -64,47 +64,36 @@ export class SelectableTextRuntime implements WorkRuntime {
  private admission(snapshot:Snapshot<Mission>,workId:string,expectedRevision:number,choice?:ExecutionChoice,owned=false):SelectionPreflight {
   const cap=choice&&Number.isSafeInteger(choice.outputTokenCap)&&choice.outputTokenCap>0?choice.outputTokenCap:undefined;
   const result=workAdmissionPreflight(snapshot,workId,expectedRevision,cap);
-  const active=this.activeWorkKey(),key=`${snapshot.value.id}\0${workId}`;
-  if(!owned&&active===key)result.diagnostics.push({code:'work_already_started',message:'This Work already has an active dispatch.'});
-  const checked={...result,ready:result.diagnostics.length===0};return checked.ready&&active!==undefined&&active!==key?hostBusyPreflight(checked):checked;
+  if(!owned&&this.#active.has(`${snapshot.value.id}\0${workId}`))result.diagnostics.push({code:'work_already_started',message:'This Work already has an active dispatch.'});
+  const checked={...result,ready:result.diagnostics.length===0};return checked.ready&&(this.#runningFixture||[...this.#active.keys()].some(key=>key!==`${snapshot.value.id}\0${workId}`))?hostBusyPreflight(checked):checked;
  }
- hasActiveAdmission(){return this.activeWorkKey()!==undefined;}
- activeWorkKey(){return this.#slot?.key;}
+ hasActiveAdmission(){return this.#runningFixture||this.#active.size>0;}
+ activeWorkKey(){return this.#runningFixture?FIXTURE_RUN_KEY:this.#active.keys().next().value;}
  async runFixture<T>(run:()=>Promise<T>){
   if(this.#draining)throw new HostDrainError();
   if(this.hasActiveAdmission())return;
-  const slot=this.#slot=new WorkAdmission(FIXTURE_RUN_KEY);
-  try{return await run();}finally{slot.finish();}
+  this.#runningFixture=true;
+  try{return await run();}finally{this.#runningFixture=false;}
  }
- hasUnsettledAdmission(){return this.#slot?.unsettled??false;}
- beginDrain(){this.#draining=true;for(const runtime of this.#active.values())runtime.beginDrain();}
+ beginDrain(){this.#draining=true;for(const runtime of this.#active.values())runtime?.beginDrain();}
  async drain(){this.beginDrain();const results=await Promise.allSettled([...this.#runs]);if(hasUnsettledRuns(results))throw new Error('Local Work admission did not settle during host drain');}
- run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string,admission?:WorkAdmission):Promise<RuntimeResult>{
-  const key=`${missionId}\0${workId}`,active=this.activeWorkKey();
-  const slot=active===undefined?(this.#slot=admission??new WorkAdmission(key)):undefined;
-  if(slot&&!admission)currentRuntimeFence()?.onAdmission?.();
-  return this.track(this.runOwned(missionId,workId,runId,expectedRevision,choice,slot,active!==key,activationActorId),slot);
- }
- private async runOwned(missionId:string,workId:string,runId:string,expectedRevision:number,choice:ExecutionChoice|undefined,slot:WorkAdmission|undefined,busy:boolean,activationActorId?:string):Promise<RuntimeResult>{
+ run(missionId:string,workId:string,runId:string,expectedRevision:number,choice?:ExecutionChoice,activationActorId?:string):Promise<RuntimeResult>{const key=`${missionId}\0${workId}`,owned=!this.hasActiveAdmission(),busy=!owned&&!this.#active.has(key);if(owned){this.#active.set(key,undefined);currentRuntimeFence()?.onAdmission?.();}const task=this.runOwned(missionId,workId,runId,expectedRevision,choice,owned,busy,activationActorId);this.#runs.add(task);void task.finally(()=>{if(owned)this.#active.delete(key);this.#runs.delete(task);}).catch(()=>{});return task;}
+ private async runOwned(missionId:string,workId:string,runId:string,expectedRevision:number,choice:ExecutionChoice|undefined,owned:boolean,busy:boolean,activationActorId?:string):Promise<RuntimeResult>{
   const snapshot=await this.#store.load(missionId);if(!snapshot)throw new Error('Unknown Mission');const work=snapshot.value.works.find(w=>w.id===workId);if(!work)throw new Error('Unknown Work');
-  if(this.#draining)return {status:'blocked',snapshot,reason:'Local host is draining; no new run is admitted.'};let admission=this.admission(snapshot,workId,expectedRevision,choice,!!slot);if(!slot&&admission.ready)admission=busy?hostBusyPreflight(admission):{...admission,ready:false,diagnostics:[{code:'work_already_started',message:'At request admission this Work already had a local dispatch.'}]};if(!admission.ready||!slot)return rejectedRun(admission,snapshot);
+  if(this.#draining)return {status:'blocked',snapshot,reason:'Local host is draining; no new run is admitted.'};let admission=this.admission(snapshot,workId,expectedRevision,choice,owned);if(!owned&&admission.ready)admission=busy?hostBusyPreflight(admission):{...admission,ready:false,diagnostics:[{code:'work_already_started',message:'At request admission this Work already had a local dispatch.'}]};if(!admission.ready)return rejectedRun(admission,snapshot);
   const prepared=this.prepare({...snapshot.value,criteria:work.criteria},choice);
   if(!prepared.runtime)return {status:'blocked',snapshot,reason:prepared.diagnostics.map(d=>d.message).join(' '),diagnostics:prepared.diagnostics};
-  this.#active.set(slot,prepared.runtime);return prepared.runtime.run(missionId,workId,runId,expectedRevision,choice,activationActorId,slot);
+  const key=`${missionId}\0${workId}`;this.#active.set(key,prepared.runtime);return prepared.runtime.run(missionId,workId,runId,expectedRevision,choice,activationActorId);
  }
- resume(missionId:string,workId:string,admission?:WorkAdmission):Promise<RuntimeResult>{
-  const slot=this.hasActiveAdmission()?undefined:(this.#slot=admission??new WorkAdmission(`${missionId}\0${workId}`));
+ resume(missionId:string,workId:string):Promise<RuntimeResult>{
+  const key=`${missionId}\0${workId}`,owned=!this.hasActiveAdmission();if(owned)this.#active.set(key,undefined);
   const task=(async()=>{const snapshot=await this.#store.load(missionId);if(!snapshot)throw new Error('Unknown Mission');const run=snapshot.value.works.find(w=>w.id===workId)?.runtimeRun,bindings=run?.connectionBindings;
-   if(!slot||this.#draining||!bindings)return {status:'blocked' as const,snapshot,reason:'No original available runtime'};
+   if(!owned||this.#draining||!bindings)return {status:'blocked' as const,snapshot,reason:'No original available runtime'};
    const prepared=this.prepare({...snapshot.value,criteria:snapshot.value.works.find(w=>w.id===workId)!.criteria},{executorProfileId:bindings.executor.profileId,verifierProfileId:bindings.verifier.profileId,authorizationId:run!.authorizationId,outputTokenCap:run!.outputTokenCap});
    if(!prepared.runtime)return {status:'blocked' as const,snapshot,reason:prepared.diagnostics.map(d=>d.message).join(' ')};
-   this.#active.set(slot,prepared.runtime);return prepared.runtime.resume(missionId,workId,slot);
-  })();return this.track(task,slot);
+   this.#active.set(key,prepared.runtime);return prepared.runtime.resume(missionId,workId);
+  })();this.#runs.add(task);void task.finally(()=>{if(owned)this.#active.delete(key);this.#runs.delete(task);}).catch(()=>{});return task;
  }
- private track(task:Promise<RuntimeResult>,slot?:WorkAdmission){
-  this.#runs.add(task);void task.finally(()=>{if(slot){slot.finish();this.#active.delete(slot);}this.#runs.delete(task);}).catch(()=>{});return task;
- }
- #runtimeFor(key:string){return this.#slot?.key===key?this.#active.get(this.#slot):undefined;}
- owns(missionId:string,workId:string,runId:string){return this.#runtimeFor(`${missionId}\0${workId}`)?.owns(missionId,workId,runId)??false;}
- interrupt(missionId:string,workId:string){this.#runtimeFor(`${missionId}\0${workId}`)?.interrupt(missionId,workId);}
+ owns(missionId:string,workId:string,runId:string){return this.#active.get(`${missionId}\0${workId}`)?.owns(missionId,workId,runId)??false;}
+ interrupt(missionId:string,workId:string){this.#active.get(`${missionId}\0${workId}`)?.interrupt(missionId,workId);}
 }
